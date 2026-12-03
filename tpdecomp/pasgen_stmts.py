@@ -1,0 +1,930 @@
+from z80dis import fmt
+"""Anweisungsausgabe (wird in pasgen.Gen eingehaengt)."""
+import re
+from pasgen import *
+from pasgen import Gen
+
+
+def blk(self, stmts, ind, labels):
+    pad = '  ' * ind
+    body = self.ps(stmts, ind + 1, labels)
+    return [pad + 'begin'] + body + [pad + 'end']
+
+
+Gen.blk = blk
+
+
+Gen.absvars = {}
+Gen.arrpar = {}
+Gen.moveparam = {}
+Gen.litconsts = {}
+Gen.litowner = {}
+Gen.idxtop = {}
+Gen.littop = {}
+Gen.curproc = None
+
+
+def bdosarg(self, x, i):
+    """Argument von bdos/bios: Adresse einer Variablen -> addr(var) bzw. addr(var[idx])."""
+    if i == 1 and x[0] == 'adr': return 'addr(%s)' % self.vname(x[1])
+    if i == 1 and x[0] == 'add' and x[1][0] == 'adr':
+        b, t, o = analyze_addr(x)
+        if b[0] == 'adr' and b[1] in self.vars and len(t) == 1 and t[0][0] == 'k' and not o:
+            v = self.vars[b[1]]
+            return 'addr(%s[%d])' % (v.name, t[0][1])
+    if i == 1 and x[0] == 'k' and x[1] in self.absvarsat: return 'addr(%s)' % self.absvarsat[x[1]]
+    return self.pe(x)
+
+
+Gen.bdosarg = bdosarg
+Gen.absvarsat = {}
+
+
+def pstmt(self, s, ind, labels):
+    pad = '  ' * ind
+    k = s[0]
+    if k == 'assign':
+        lhs, rhs = s[2], s[3]
+        if lhs[0] == 'var':
+            a = lhs[1]
+            want = 'i'
+            if lhs[2] == 1: want = self.sub.get(a, 'i')
+            if a in self.ptrvar:
+                want = 'p'
+                if rhs[0] == 'fn' and rhs[1] == 'bdoshl':
+                    return [pad + '%s := ptr(%s);' % (self.vname(a), self.pe(rhs))]
+            return [pad + '%s := %s;' % (self.vname(a, lhs[2]), self.pe(rhs, want))]
+        if lhs[0] == 'ind' and lhs[2] == 1 and lhs[1][0] == 'adr' and lhs[1][1] in self.vars and self.vars[lhs[1][1]].kind == 'str':
+            return [pad + 'mem[$%X] := %s;' % (lhs[1][1], self.pe(rhs))]                       # Laengenbyte (Adresse des Strings)
+        if lhs[0] == 'ind':
+            want = 'i'
+            if lhs[2] == 1:
+                kk = self.key_of(('ld1', lhs[1]))
+                want = self.tyof(('ld1', lhs[1])) or 'i' if kk is not None else 'i'
+                if want not in ('c', 'b'): want = 'i'
+                if want == 'i' and self.strchar(lhs[1]): want = 'c'
+                if want == 'i' and lhs[1][0] == 'v' and len(lhs[1]) == 2 and ('vp', lhs[1][1]) in self.sub: want = self.sub[('vp', lhs[1][1])]      # var-Byte-Parameter
+                if want == 'i':                                                       # Record-Feld mit gleichem Typ in anderen Zugriffen (with/var)
+                    bb, tt, oo = analyze_addr(lhs[1])
+                    if bb[0] == 'v' and (bb[1] in self.withtmps or bb[1] in self.vrecs) and len(tt) <= 1:
+                        rec = self.withrec.get(bb[1]) or self.vrecs.get(bb[1])
+                        for k2, t2 in self.sub.items():
+                            if isinstance(k2, tuple) and k2[0] == 'w' and k2[2] == oo and rec is not None and (self.withrec.get(k2[1]) or self.vrecs.get(k2[1])) is rec and t2 in ('c', 'b'): want = t2; break
+            if lhs[2] == 2:
+                from ptrs import match
+                m = match(lhs[1])
+                if m and m[0] in self.ptrvar and (id(self.ptrvar[m[0]]), m[1]) in self.ptrfield: want = 'p'
+            lv = self.lval(lhs[1], lhs[2])
+            if lv.endswith('[0]') and lhs[2] == 1 and lv[:-3] in {w.name for w in self.vars.values() if w.kind == 'str' or (w.isvar and getattr(self, 'scalarpar', {}).get(w.addr) == 'str')}:
+                want = 'c'                                                              # Laengenbyte eines Strings: char
+                if rhs[0] in ('fn', 'add', 'bin', 'v', 'adjk', 'dbl', 'un') and rhs[0] != 'succ': return [pad + '%s := chr(%s);' % (lv, self.pe(rhs, 'i'))]
+            return [pad + '%s := %s;' % (lv, self.pe(rhs, want))]
+        if lhs[0] == 'str':
+            return [pad + '%s := %s;' % (self.lval(lhs[1], 0), self.pe(rhs, 's'))]
+    if k == 'pcall':
+        pr = self.dc.procs[s[2]]
+        pa = [self.parg(a, sz, ar) for (a, sz), ar in zip(pr.params, s[3])]
+        return [pad + pr.name + ('(%s)' % ','.join(pa) if pa else '') + ';']
+    if k == 'call':
+        n = s[2]; args = s[3]
+        if n == 'fillchar' and args[0][0] == 'k':                               # fillchar(mem[adr],n,c)
+            return [pad + 'fillchar(mem[$%X],%s,%s);' % (args[0][1], self.pe(args[1]), self.pe(args[2], 'c' if args[2][0] == 'k' and False else 'i'))]
+        return [pad + '%s(%s);' % (n, ','.join(self.pe(x) for x in args))]
+    if k == 'call0': return [pad + s[2] + ';']
+    if k == 'raw':
+        m = self.dc.m; pc = s[1]; out = [pad + 'inline(']
+        first = True
+        while pc < s[2]:
+            k, t = fmt(m, pc, self.dc.RTL)[:2]
+            parts = ['$%02X' % b for b in m[pc:pc + k]]
+            ref = self.inline_ref(pc, k)
+            if ref is not None:                                                       # Adressoperand ist eine Variable: Name statt $lo/$hi
+                at, nm = ref
+                parts = parts[:at] + [nm] + parts[at + 2:]
+                t = re.sub(r'[0-9A-F]{4}H', lambda mo: nm, t, count=1)                 # Kommentar zeigt ebenfalls den Namen
+            bs = '/'.join(parts)
+            out.append(pad + ('    ' if first else '   /') + ('%-20s' % bs) + ' (* %s *)' % t)
+            first = False; pc += k
+        out.append(pad + ');')
+        return out
+    if k == 'halt': return [pad + 'halt;']
+    if k == 'exit': return [pad + 'exit;']
+    if k == 'goto': return [pad + 'goto %s;' % self.labname(s[2])]
+    if k == 'write':
+        parts = []
+        if s[2] is not None: parts.append(self.filename(s[2]))
+        for kind, val, w in s[3]:
+            if kind == 'int': x = self.pe(val)
+            elif kind == 'real':
+                x = self.rexpr(val)
+                if not (w[1][0] == 'k' and w[1][1] == 0xFFFF):
+                    x += ':' + self.pe(w[0]) + ':' + self.pe(w[1])
+                elif not (w[0][0] == 'k' and w[0][1] == 0x12):
+                    x += ':' + self.pe(w[0])
+            elif kind == 'char':
+                x = self.pe(val, 'c')
+                if val[0] == 'ld1' and (x.startswith('mem[') or (x.endswith(']') and x.split('[')[0] in {self.vars[b].name for b in self.bufpar})): x = 'chr(%s)' % x        # Byte aus Speicher/Puffer: chr(..)
+            elif kind == 'bool': x = self.pe(val, 'b')
+            elif kind == 'cstr': x = pstr(val[1])
+            elif kind == 'str': x = self.pe(val, 's')
+            else: raise Fail('warg %s' % kind)
+            if w is not None and kind not in ('cstr', 'real') and not (w[0] == 'k' and w[1] == 0):
+                x += ':' + self.pe(w)
+            parts.append(x)
+        nm = 'writeln' if s[4] else 'write'
+        return [pad + (nm + '(%s);' % ','.join(parts) if parts else nm + ';')]
+    if k == 'read':
+        parts = []
+        if s[2] is not None: parts.append(self.filename(s[2]))
+        for kind, ad, ex in s[3]:
+            if kind == 'str' and ad[0] == 'k':                       # Zeichenkette an absoluter Adresse: absolute-Variable
+                ml = ex if isinstance(ex, int) else 255
+                key = (ad[1], ml)
+                if key not in self.absvars: self.absvars[key] = self.nm('abs')
+                parts.append(self.absvars[key])
+            else:
+                parts.append(self.lval(ad, 0))
+        nm = 'readln' if s[4] else 'read'
+        return [pad + (nm + '(%s);' % ','.join(parts) if parts else nm + ';')]
+    if k == 'if':
+        out = [pad + 'if %s then' % self.pe(s[2], 'b')] + self.blk(s[3], ind, labels)
+        if s[4] is not None:
+            out.append(pad + 'else')
+            out += self.blk(s[4], ind, labels)
+        out[-1] += ';'
+        return out
+    if k == 'while':
+        out = [pad + 'while %s do' % self.pe(s[2], 'b')] + self.blk(s[3], ind, labels)
+        out[-1] += ';'; return out
+    if k == 'repeat':
+        return [pad + 'repeat'] + self.ps(s[2], ind + 1, labels) + [pad + 'until %s;' % self.pe(s[3], 'b')]
+    if k == 'for':
+        out = [pad + 'for %s := %s %s %s do' % (self.vname(s[2][1]), self.pe(s[3]),
+                                                'downto' if s[5] else 'to', self.pe(s[4]))]
+        out += self.blk(s[6], ind, labels)
+        out[-1] += ';'; return out
+    if k == 'case':
+        w = 'c' if self.tyof(s[2]) == 'c' else 'i'
+        out = [pad + 'case %s of' % self.pe(s[2], w)]
+        for labs, body in s[3]:
+            def lab1(x):
+                if isinstance(x, tuple): return lab1(x[1]) + '..' + lab1(x[2])
+                return pchar(x) if w == 'c' else str(S(x))
+            ls = ','.join(lab1(x) for x in labs)
+            out.append(pad + '  %s:' % ls)
+            out += self.blk(body, ind + 2, labels)
+            out[-1] += ';'
+        if s[4] is not None:
+            out.append(pad + '  else')
+            out += self.ps(s[4], ind + 2, labels)
+        out.append(pad + 'end;')
+        return out
+    if k == 'with':
+        out = [pad + 'with %s do' % self.lval_with(s[2], s[3])] + self.blk(s[4], ind, labels)
+        out[-1] += ';'; return out
+    raise Fail('pstmt %s' % (s[0],))
+
+
+Gen.pstmt = pstmt
+
+
+# Befehle mit 16-Bit-Speicheradresse als Operand: (Praefixlaenge, Opcodes)
+_ADR_OPS = {0x22, 0x2A, 0x32, 0x3A, 0x01, 0x11, 0x21, 0x31}
+_ED_ADR_OPS = {0x43, 0x4B, 0x53, 0x5B, 0x63, 0x6B, 0x73, 0x7B}
+
+
+def inline_ref(self, pc, k):
+    """Hat der Befehl bei pc einen Adressoperanden, der auf eine Variable zeigt?  Rueckgabe (Operandposition, Name) oder None."""
+    m = self.dc.m
+    b0 = m[pc]
+    if b0 in (0xDD, 0xFD):
+        at = 2 if m[pc + 1] in _ADR_OPS and k == 4 else None
+    elif b0 == 0xED:
+        at = 2 if m[pc + 1] in _ED_ADR_OPS and k == 4 else None
+    elif b0 in _ADR_OPS and k == 3:
+        at = 1
+    else:
+        return None
+    if at is None: return None
+    adr = m[pc + at] | m[pc + at + 1] << 8
+    if b0 in (0x01, 0x11, 0x21, 0x31) and not self.isdata(adr): return None        # LD rp,nn: nur wenn nn eine Datenadresse ist
+    nm = self.inline_name(adr)
+    return (at, nm) if nm else None
+
+
+def inline_name(self, adr):
+    """Pascal-Ausdruck (Variable oder Variable+Offset) fuer eine Datenadresse, sonst None."""
+    if not self.isdata(adr): return None
+    best = None
+    for a, v in self.vars.items():
+        if a in getattr(self, 'hidden', ()) or getattr(v, 'iscon', False): continue
+        sz = max(v.size or 1, 1)
+        if a <= adr < a + sz and (best is None or a > best[0]): best = (a, v)
+    if best is None: return None
+    a, v = best
+    nm = self.vname(a)
+    if v.kind == 'recvar' and getattr(v, 'rec', None) is not None and adr != a:
+        return nm + '+%d' % (adr - a)
+    return nm if adr == a else '%s+%d' % (nm, adr - a)
+
+
+Gen.inline_ref = inline_ref
+Gen.inline_name = inline_name
+
+
+def ptrtarget(self, x):
+    """Ziel von getmem/freemem/Zeiger-var-Parameter: Zeigervariable (Alias) statt Integer."""
+    if x[0] == 'v' and len(x) == 2 and x[1] in getattr(self, 'ptrparam', ()): return self.vname(x[1])
+    b, t, o = analyze_addr(x)
+    if b[0] == 'adr' and b[1] in getattr(self, 'ptralias', {}):
+        s = self.lval(x, 0); v = self.vars[b[1]]; nm = self.ptralias[b[1]][0]
+        return nm + s[len(v.name):] if s.startswith(v.name) else nm
+    return self.lval(x, 0)
+
+
+Gen.ptrtarget = ptrtarget
+
+
+def filename(self, f):
+    if f[0] == 'k' and f[1] in FILENAMES: return FILENAMES[f[1]]
+    return self.pe(f)
+
+
+Gen.filename = filename
+
+
+def lval_with(self, addr, tmp):
+    b, terms, off = analyze_addr(addr)
+    v = self.vars.get(b[1]) if b[0] in ('adr', 'v') else None
+    if v is not None and v.rec is not None: self.withrec[tmp] = v.rec
+    if b[0] == 'v' and v is not None and v.isvar and not terms and not off:                  # with par do (var-Parameter)
+        r = self.vrecs.get(b[1]) or self.varrec(b[1])
+        if r is not None:
+            self.withrec[tmp] = r
+            return v.name
+    if b[0] == 'v' and b[1] in self.withtmps and len(terms) == 0 and off and getattr(self.withrec.get(b[1]), 'subrecs', {}).get(off) is not None:     # with outer.feld do (geschachtelter Record)
+        return self.fieldname(self.withrec[b[1]], off)
+    if b[0] == 'v' and v is not None and v.isvar and not terms and off:                                 # with par.feld do: Unterrecord eines var-Record-Parameters
+        pr_ = self.vrecs.get(b[1])
+        if pr_ is not None and self.withrec.get(tmp) is pr_:                                        # derselbe Record: with par do
+            return v.name
+        if pr_ is not None and off in getattr(pr_, 'subrecs', {}):
+            self.withrec[tmp] = pr_.subrecs[off]
+            return '%s.%s' % (v.name, self.fieldname(pr_, off))
+    if tmp not in self.withrec and self.withacc.get(tmp):                                  # verschachteltes with / Zeiger ohne Record: Record aus den Feldzugriffen
+        from pasgen import Rec
+        r = Rec()
+        for off, sz in self.withacc[tmp].items(): r.fields[off] = sz if sz else 1
+        r.name = self.nm('rec'); self.recs.append(r); self.withrec[tmp] = r
+        if v is not None and v.kind == 'int' and not terms and not off: v.rec = r; v.ptr = True
+    if b[0] == 'v' and v is not None and v.ptr and v.rec is not None and not terms and not off:       # with p^ do (Zeiger auf Record)
+        self.withrec[tmp] = v.rec
+        return v.name + '^'
+    self.nofield = True
+    try:
+        return self.lval(addr, 0)
+    finally:
+        self.nofield = False
+
+
+Gen.lval_with = lval_with
+
+
+# ============================================================ Deklarationen & Ausgabe
+def tname(self, v):
+    if v.kind == 'arr' and v.addr in {x.addr for x in getattr(self, 'arrpar', {}).values()} and not getattr(self, '_intname', False):    # Array als var-Parameter: benannter Typ
+        self._intname = True
+        try: raw = self.tname(v)
+        finally: self._intname = False
+        return self.strtypes.setdefault(raw, self.nm('type'))
+    if v.addr in getattr(self, 'vartype', {}) and v.kind in ('fill', 'arr', 'b1', 'blob') and self.vartype[v.addr] == v.size:
+        return self.strtypes.setdefault('array[0..%d] of byte' % (v.size - 1), self.nm('type'))       # gleicher benannter Typ wie der var-Parameter
+    if v.addr in self.ptrvar and v.kind == 'int': return self.ptrvar[v.addr].ptrname
+    if v.addr in getattr(self, 'bufptr', set()) and v.kind == 'int':
+        if self.bufpar:                                                                                  # Zeiger auf denselben Puffertyp wie die var-Parameter
+            return self.strtypes.setdefault('^' + self.strtypes.setdefault('array[0..32766] of byte', self.nm('type')), self.nm('type'))
+        return self.strtypes.setdefault('^byte', self.nm('type'))      # Puffer-Zeiger (getmem mit variabler Groesse)
+    if v.kind == 'recvar': return v.rec.name
+    if v.ptr and v.rec is not None: return '^' + v.rec.name
+    if v.kind == 'int': return 'integer'
+    if v.kind == 'b1':
+        return {'c': 'char', 'b': 'boolean'}.get(self.sub.get(v.addr), 'byte')
+    if v.kind == 'str': return 'string[%d]' % v.maxlen
+    if v.kind == 'fill': return 'array[1..%d] of byte' % v.size
+    if v.kind == 'arr':
+        if v.ekind == 'rec': et = v.rec.name
+        elif v.ekind == 'str': et = 'string[%d]' % v.maxlen
+        elif v.ekind == 'b1': et = {'c': 'char', 'b': 'boolean'}.get(self.sub.get(('e', v.addr, 0)), 'byte')
+        else: et = 'integer'
+        dims = ','.join('%d..%d' % (lo, lo + n - 1) for lo, n, st in v.dims)
+        return 'array[%s] of %s' % (dims, et)
+    raise Fail('tname %s' % v.kind)
+
+
+Gen.tname = tname
+
+
+def declvars(self, items, pad):
+    out = []
+    for kind, x in items:
+        if kind == 'var':
+            out.append(pad + '%s: %s;' % (x.name, self.tname(x)))
+        elif kind == 'fill':
+            out.append(pad + '%s: array[1..%d] of byte;' % (self.nm('fill'), x))
+    return out
+
+
+Gen.declvars = declvars
+
+
+Gen.strtypes = {}
+
+
+def pproc(self, pr, ind):
+    pad = '  ' * ind
+    params = []
+    for (a, s) in pr.params:
+        v = self.vars[a]
+        if v.kind in ('text', 'file') and a in getattr(self, 'fileparam', {}):
+            ty = 'text' if v.kind == 'text' else self.strtypes.setdefault('file', self.nm('type'))
+        elif v.isvar and a in getattr(self, 'scalarpar', {}):
+            if isinstance(self.scalarpar[a], tuple):
+                ty = self.strtypes.setdefault('array[0..%d] of byte' % (self.scalarpar[a][1] - 1), self.nm('type'))
+            elif self.scalarpar[a] == 'str':
+                ml = self.strfield.get(a, {}).get(0, 0)
+                ml = ml if ml and ml > 0 else 255
+                self.needv = True
+                ty = self.strtypes.setdefault('string[%d]' % ml, self.nm('type'))
+            else:
+                ty = 'integer' if self.scalarpar[a] == 2 else {'c': 'char', 'b': 'boolean'}.get(self.sub.get(('vp', a)), 'byte')
+                if self.scalarpar[a] == 'ptr': ty = self.strtypes.setdefault('^byte', self.nm('type'))
+                if a in self.bufpar: ty = self.strtypes.setdefault('array[0..32766] of byte', self.nm('type'))       # Puffer-Parameter
+        elif v.isvar and a in getattr(self, 'arrpar', {}):
+            av = self.arrpar[a]
+            ty = self.tname(av)
+        elif v.isvar and a in self.vrecs:
+
+            ty = self.vrecs[a].name
+
+        elif v.kind == 'set' and not v.isvar:
+            ty = self.strtypes.setdefault(self.tname(v), self.nm('type'))                   # Set-Wertparameter: benannter Typ
+        else:
+            if v.ptr and v.rec is not None and v.role == 'par':
+                ty = self.strtypes.setdefault('^' + v.rec.name, self.nm('type'))              # Zeiger-Wertparameter: with p^ do
+            else:
+                ty = 'integer' if s == 2 and v.addr not in self.ptrvar else self.tname(v)
+            if ty.startswith(('string[', 'array[')):
+                nm = self.strtypes.get(ty)
+                if nm is None: nm = self.strtypes[ty] = self.nm('type')
+                ty = nm
+        params.append('%s%s: %s' % ('var ' if v.isvar else '', v.name, ty))
+    head = '%s %s%s' % ('function' if pr.isfunc else 'procedure', pr.name, '(%s)' % '; '.join(params) if params else '')
+    if pr.isfunc:
+        rv = self.vars.get(pr.resaddr)
+        rt = 'real' if pr.isreal else 'integer' if pr.ressize == 2 else {'c': 'char', 'b': 'boolean'}.get(self.sub.get(pr.resaddr), 'byte')
+        if pr.isstr:
+            rt = self.strtypes.setdefault('string[%d]' % pr.strmax, self.nm('type'))
+        head += ': ' + rt
+    out = ['{$A-}' if pr.aminus else '{$A+}', pad + head + ';']
+    labels = self.labels_for(pr)
+    lines = self.decl_body(pr, ind)
+    out += lines
+    return out
+
+
+Gen.pproc = pproc
+
+
+def labels_for(self, pr):
+    ctx = pr.ctx if pr is not None else self.dc.main_ctx
+    return ctx.labels
+
+
+Gen.labels_for = labels_for
+
+
+def _ownerroot(self, o):
+    """Die Konstanten liegen im Code der aeusseren Prozedur (vor dem Rumpf, ueber JP uebersprungen): oberste Prozedur."""
+    while o is not None and o.parent is not None: o = o.parent
+    return o
+
+
+Gen._ownerroot = _ownerroot
+
+
+def decl_body(self, pr, ind):
+    pad = '  ' * ind
+    out = []
+    ctx = pr.ctx if pr is not None else self.dc.main_ctx
+    labs = sorted(ctx.labels)
+    for a in labs: self.labname(a)
+    if labs:
+        out.append(pad + 'label ' + ','.join(self.labmap[a] for a in labs) + ';')
+    items = self.decl.get(pr, [])
+    # Vom Rumpf benutzte eingebettete Literale ("typisierte Konstanten"): im Block der ersten benutzenden Prozedur
+    if pr is not None:
+        mine = [(k, self.litconsts[k]) for k, o in self.littop.items() if o is pr]
+
+        mine2 = [(sp, nm) for sp, nm in self.arrconsts.items() if self.idxtop.get(sp) is pr]
+        if mine or mine2:
+            out.append(pad + 'const')
+            for (lo, hi), nm in mine2:
+                lit = bytes(self.dc.m[lo:hi])
+                out.append(pad + '  %s: array[0..%d] of char = %s;' % (nm, len(lit) - 1, pstr(lit)))
+            for (a, n), (nm, lit) in mine: out.append(pad + '  %s: array[1..%d] of char = %s;' % (nm, len(lit), pstr(lit)))
+    # Typen fuer Records
+    vs = self.declvars([i for i in items if i[0] != 'proc'], pad + '  ')
+    pieces = []
+    cur = []
+    for it in items:
+        if it[0] == 'proc':
+            if cur:
+                pieces.append(('v', cur)); cur = []
+            pieces.append(('p', it[1]))
+        else:
+            cur.append(it)
+    if cur: pieces.append(('v', cur))
+    for kind, x in pieces:
+        if kind == 'v':
+            out.append(pad + 'var')
+            out += self.declvars(x, pad + '  ')
+        else:
+            out += self.pproc(x, ind)
+    stmts = (pr.stmts if pr is not None else self.dc.main_stmts)
+    if pr is not None and pr.isfunc:
+        pass
+    prev = self.curproc; self.curproc = pr
+    body = self.ps(stmts, ind + 1, labs)
+    self.curproc = prev
+    out.append(pad + 'begin')
+    out += body
+    out.append(pad + ('end;' if pr is not None else 'end.'))
+    return out
+
+
+Gen.decl_body = decl_body
+
+
+# ============================================================ typisierte Konstanten
+def cval(self, v, a, size, kind_hint=None):
+    m = self.dc.m
+    if v.kind == 'int': return str(S(m[a] | m[a + 1] << 8))
+    if v.kind == 'b1':
+        x = m[a]; s = self.sub.get(v.addr)
+        if s == 'c': return pchar(x)
+        if s == 'b': return 'true' if x else 'false'
+        return str(x)
+    if v.kind == 'str':
+        n = m[a]; return pstr(bytes(m[a + 1:a + 1 + n]))
+    if v.kind == 'fill' or v.kind == 'blob':
+        return '(' + ','.join('0' for _ in range(size)) + ')'
+    if v.kind == 'arr':
+        dims = v.dims
+        def rec(d, base):
+            lo, cnt, stride = dims[d]
+            parts = []
+            for i in range(cnt):
+                p = base + i * stride
+                if d + 1 < len(dims): parts.append(rec(d + 1, p))
+                elif v.ekind == 'int': parts.append(str(S(m[p] | m[p + 1] << 8)))
+                elif v.ekind == 'str': parts.append(pstr(bytes(m[p + 1:p + 1 + m[p]])))
+                else: parts.append(str(m[p]))
+            return '(' + ','.join(parts) + ')'
+        return rec(0, a)
+    if kind_hint == 'raw': return '(' + ','.join(str(m[a + i]) for i in range(size)) + ')'
+    raise Fail('cval')
+
+
+Gen.cval = cval
+
+
+def const_lines(self):
+    dc = self.dc
+    regions = ([(dc.constlo, dc.consthi)] if dc.constlo else []) + list(dc.topconst)
+    out = []
+    for lo, hi in regions:
+        cv = sorted((v for v in self.vars.values() if v.iscon and lo <= v.addr < hi), key=lambda v: v.addr)
+        pos = lo
+        for v in cv:
+            if v.addr > pos:
+                n = v.addr - pos
+                out.append('  %s: array[1..%d] of byte = %s;' % (self.nm('con'), n, self.cval(Var(0), pos, n, 'raw')))
+            v.name = v.name or self.nm('con')
+            out.append('  %s: %s = %s;' % (v.name, self.tname(v), self.cval(v, v.addr, v.size)))
+            pos = v.addr + v.size
+        if pos < hi:
+            n = hi - pos
+            out.append('  %s: array[1..%d] of byte = %s;' % (self.nm('con'), n, self.cval(Var(0), pos, n, 'raw')))
+    return ['const'] + out if out else []
+
+
+Gen.const_lines = const_lines
+
+
+# ============================================================ Layout-Simulation (ersetzt Fruehfassung)
+def layout_scope(self, owner, cursor):
+    """Variablen und Prozeduren eines Bereichs in absteigender Adressreihenfolge (so legt TP 3 sie an)."""
+    vs = sorted(self.byown.get(owner, []), key=lambda v: -v.addr)
+    items = []
+    vi = 0
+
+    def put_var():
+        nonlocal vi, cursor
+        v = vs[vi]; vi += 1
+        if cursor > v.addr + v.size: items.append(('fill', cursor - (v.addr + v.size)))
+        items.append(('var', v)); cursor = v.addr
+
+    for pr in self.children[owner]:
+        hdr = ([(pr.resaddr, pr.ressize)] if pr.isfunc else []) + list(pr.params)
+        own = self.byown.get(pr, [])
+        if hdr: high = max(a + s for a, s in hdr)
+        elif own: high = max(v.addr + v.size for v in own) + RESERVE
+        else: high = None
+        if high is not None:
+            while vi < len(vs) and vs[vi].addr >= high: put_var()        # Variablen oberhalb dieser Prozedur
+            if cursor > high: items.append(('fill', cursor - high))
+            cursor = high
+        else:
+            # Prozedur ohne Daten: 8 Byte Reserve hinter dem Cursor. Variablen, die daran anschliessen oder in die Reserve
+            # hineinragen wuerden, liegen davor.
+            while vi < len(vs) and (vs[vi].addr + vs[vi].size == cursor or vs[vi].addr + vs[vi].size > cursor - RESERVE): put_var()
+        if hdr: cursor = min(a for a, s in hdr)
+        cursor -= RESERVE
+        self.decl[pr], cursor = self.layout_scope(pr, cursor)
+        items.append(('proc', pr))
+    while vi < len(vs): put_var()
+    return items, cursor
+
+
+Gen.layout_scope = layout_scope
+
+
+def build_decls2(self):
+    self.top = self.dc.datahi - 0x88
+    self.decl = {}
+    self.decl[None], _ = self.layout_scope(None, self.top)
+
+
+Gen.build_decls = build_decls2
+
+
+# ============================================================ Dateien, Heap, Move
+def fvar(self, e):
+    """Dateivariable (Adresse) -> Name."""
+    if e[0] == 'adr':
+        v = self.vars.get(e[1])
+        if v is not None and v.kind == 'recvar' and v.rec is not None and 0 in getattr(v.rec, 'filefields', ()):
+            return '%s.%s' % (v.name, self.fieldname(v.rec, 0))               # Datei als erstes Feld des Puffer-Records
+        return self.vname(e[1])
+    return self.lval(e, 0)
+
+
+Gen.fvar = fvar
+
+
+_pstmt_old = Gen.pstmt
+
+
+def pstmt2(self, s, ind, labels):
+    pad = '  ' * ind
+    k = s[0]
+    if k == 'fcall':
+        name, args, mode = s[2], s[3], s[4]
+        if name in ('assign',):
+            return [pad + 'assign(%s,%s);' % (self.fvar(args[0]), self.pe(args[1], 's'))]
+        if name in ('reset', 'rewrite', 'close', 'erase'):
+            return [pad + '%s(%s);' % (name, self.fvar(args[0]))]
+        if name == 'rename':
+            return [pad + 'rename(%s,%s);' % (self.fvar(args[0]), self.pe(args[1], 's'))]
+        if name == 'seek':
+            return [pad + 'seek(%s,%s);' % (self.fvar(args[0]), self.pe(args[1]))]
+        if name in ('blockread', 'blockwrite'):
+            rest = [self.pe(args[2])] if len(args) == 3 else [self.pe(args[2]), self.lval(args[3], 0)]
+            return [pad + '%s(%s);' % (name, ','.join([self.fvar(args[0]), self.lval(args[1], 0)] + rest))]
+        if name == 'move':
+            src = args[0]
+            b0, t0, o0 = analyze_addr(src)
+            pr1 = len(t0) == 1 and t0[0][0] == 'pred' and t0[0][1] == ('k', 1)
+            if b0[0] == 'adr' and self.dc.isspan(b0[1]) and (pr1 or not t0) and args[2][0] == 'k':      # typisierte Konstante im Code
+                n = args[2][1]
+                lit = bytes(self.dc.m[b0[1]:b0[1] + n])
+                nm = self.litconsts.get((b0[1], n))
+                if nm is None: nm = self.litconsts[(b0[1], n)] = (self.nm('lit'), lit)
+                self.litowner[(b0[1], n)] = self.curproc
+                return [pad + 'move(%s%s,%s,%s);' % (nm[0], '[1]' if pr1 else '', self.lval(args[1], 0), self.pe(args[2]))]
+            def mv(x):
+                if x[0] == 'add':                                                    # arr[i] + k  ->  arr[i].feld (Byte-Offset k-1 im Record)
+                    b1, t1, o1 = analyze_addr(x)
+                    ks = [t for t in t1 if t[0] == 'k']
+                    if b1[0] == 'adr' and b1[1] in self.vars and self.vars[b1[1]].kind == 'arr' and self.vars[b1[1]].rec is not None                             and len(ks) == 1 and len(t1) == 2:
+                        v1 = self.vars[b1[1]]
+                        other = [t for t in t1 if t[0] != 'k'][0]
+                        s0, ix = split_stride(other)
+                        lo, ix2 = peel_adjust(ix)
+                        off = ks[0][1] - 1 + o1
+                        if off in v1.rec.fields: return '%s[%s].%s[1]' % (v1.name, self.pe(ix2, 'i'), self.fieldname(v1.rec, off))        # erstes Zeichen des String-Feldes
+                if x[0] == 'v' and len(x) == 2 and x[1] in self.moveparam: return self.vname(x[1])               # var-Parameter als Ganzes
+                return self.lval(x, 0)
+            return [pad + 'move(%s,%s,%s);' % (mv(args[0]), mv(args[1]), self.pe(args[2]))]
+        if name in ('getmem', 'freemem'):
+            return [pad + '%s(%s,%s);' % (name, self.ptrtarget(args[0]), self.pe(args[1]))]
+        if name in ('mark', 'release'):
+            return [pad + '%s(%s);' % (name, self.lval(args[0], 0))]
+        if name == 'delete':
+            return [pad + 'delete(%s,%s,%s);' % (self.lval(args[0], 0), self.pe(args[1]), self.pe(args[2]))]
+        raise Fail('fcall %s' % name)
+    if k == 'fio':
+        f = self.fvar(s[2])
+        self.nofield = True
+        try: vals = [self.lval(v, 0) for v in s[3]]
+        finally: self.nofield = False
+        return [pad + '%s(%s,%s);' % ('write' if s[4] else 'read', f, ','.join(vals))]
+    return _pstmt_old(self, s, ind, labels)
+
+
+Gen.pstmt = pstmt2
+
+
+# ============================================================ Real, Set
+_tname_old = Gen.tname
+
+
+def tname2(self, v):
+    if v.kind == 'real': return 'real'
+    if v.kind == 'text': return 'text'
+    if v.kind == 'file': return 'file'
+    if v.kind == 'ofile': return 'file of %s' % self.ofiletype(v)
+    if v.kind == 'set':
+        # BC-Wert = Bytes: 32 -> set of char / 0..255; sonst 0..(8*n-1)
+        n = v.size
+        return 'set of char' if n == 32 and self.setchar.get(v.addr) else 'set of 0..%d' % (8 * n - 1)
+    return _tname_old(self, v)
+
+
+Gen.tname = tname2
+Gen.setchar = {}
+
+_pe_old = Gen.pe
+
+
+def setexpr(self, e, w='i'):
+    k = e[0]
+    if k == 'setv': return self.lval(e[1], 0)
+    if k == 'sset':
+        parts = []
+        for x in e[1]:
+            if x[0] == 'e': parts.append(self.pe(x[1], w))
+            else: parts.append('%s..%s' % (self.pe(x[1], w), self.pe(x[2], w)))
+        return '[%s]' % ','.join(parts)
+    if k == 'sbin':
+        return '%s %s %s' % (self.setexpr(e[2], w), e[1], self.setexpr(e[3], w))
+    raise Fail('setexpr %s' % (e,))
+
+
+Gen.setexpr = setexpr
+
+
+def rexpr(self, e, prec=0):
+    k = e[0]
+    if k == 'rv': return self.lval(e[1], 0)
+    if k == 'rcall': return self.pe(('fn', e[1], e[2]))
+    if k == 'rk':
+        return self.realconst(e[1], e[2], e[3])
+    if k == 'rfn':
+        n, a = e[1], e[2]
+        if n == 'int2real': return self.pe(a[0])
+        if n == 'neg': return '-' + self.rexpr(a[0], 9)
+        if n == 'random': return 'random'
+        return '%s(%s)' % (n, self.rexpr(a[0]))
+    if k == 'rbin':
+        # Operanden: e[2] = links (HL-Register), e[3] = rechts (alt) -- der Compiler laedt links zuerst
+        p = 5 if e[1] in '*/' else 4
+        s = '%s %s %s' % (self.rexpr(e[3], p), e[1], self.rexpr(e[2], p + 1))
+        return '(%s)' % s if prec > p else s
+    raise Fail('rexpr %s' % (e,))
+
+
+Gen.rexpr = rexpr
+
+
+def real_decode(hl, de, bc):
+    exp = hl & 0xFF
+    if exp == 0: return 0.0
+    m0 = (hl >> 8) & 0xFF
+    mant = ((bc & 0x7FFF) << 24) | (de << 8) | m0
+    val = (1 + mant / float(1 << 39)) * 2.0 ** (exp - 129)
+    return -val if bc & 0x8000 else val
+
+
+def real_encode(x):
+    """Wert -> (hl, de, bc) wie der TP3-Compiler (Mantisse auf 39 Bit gerundet)."""
+    if x == 0: return (0, 0, 0)
+    neg = x < 0
+    x = abs(x)
+    import math
+    e = math.floor(math.log2(x))
+    f = x / 2.0 ** e
+    if f >= 2.0: f /= 2; e += 1
+    if f < 1.0: f *= 2; e -= 1
+    mant = int((f - 1.0) * (1 << 39))
+    if mant >= 1 << 39: mant = 0; e += 1
+    exp = e + 129
+    hl = ((mant & 0xFF) << 8) | exp
+    de = (mant >> 8) & 0xFFFF
+    bc = (mant >> 24) & 0x7FFF | (0x8000 if neg else 0)
+    return (hl, de, bc)
+
+
+def realconst(self, hl, de, bc):
+    v = real_decode(hl, de, bc)
+    if v == 0: return '0.0'
+    # kuerzeste Darstellung, die dieselben Bytes liefert
+    for digits in range(1, 18):
+        s = '%.*e' % (digits - 1, v)
+        if real_encode(float(s)) == (hl, de, bc):
+            m, ex = s.split('e'); ex = int(ex)
+            if '.' not in m: m += '.0'
+            if -4 <= ex <= 9:
+                f = '%.*f' % (max(0, digits - 1 - ex), v)
+                if '.' not in f: f += '.0'
+                if real_encode(float(f)) == (hl, de, bc): return f
+            return '%se%d' % (m, ex)
+    return '%r' % v
+
+
+Gen.realconst = realconst
+
+
+# ---- Einhaengen in pe / pstmt / tyof
+_pe_prev = Gen.pe
+_tyof_prev = Gen.tyof
+_pstmt_prev = Gen.pstmt
+
+
+def pe3(self, e, want='i', prec=0):
+    k = e[0]
+    if k in ('rv', 'rk', 'rfn', 'rbin'): return self.rexpr(e, prec)
+    if k in ('setv', 'sset', 'sbin'): return self.setexpr(e)
+    if k == 'bin' and e[1] == 'in':
+        w = 'c' if self.tyof(e[2]) == 'c' else 'i'
+        s = '%s in %s' % (self.pe(e[2], w, 4), self.setexpr(e[3], w))
+        return '(%s)' % s if prec > 3 else s
+    if k == 'bin' and e[1] in CMPOPS and (e[2][0] in ('rv', 'rk', 'rfn', 'rbin') or e[3][0] in ('rv', 'rk', 'rfn', 'rbin')):
+        s = '%s %s %s' % (self.rexpr(e[2], 4), e[1], self.rexpr(e[3], 4))
+        return '(%s)' % s if prec > 3 else s
+    if k == 'bin' and e[1] in CMPOPS and (e[2][0] in ('setv', 'sset', 'sbin')):
+        s = '%s %s %s' % (self.setexpr(e[2]), e[1], self.setexpr(e[3]))
+        return '(%s)' % s if prec > 3 else s
+    if k == 'fn' and e[1] in ('trunc', 'round'):
+        return '%s(%s)' % (e[1], self.rexpr(e[2][0]))
+    if k == 'fn' and e[1] in ('hi', 'swap'):
+        return '%s(%s)' % (e[1], self.pe(e[2][0]))
+    if k == 'fn' and e[1] in ('eof', 'eoln', 'seekeof', 'seekeoln', 'filepos', 'filesize'):
+        return '%s(%s)' % (e[1], self.fvar(e[2][0]))
+    if k == 'fn' and e[1] in ('bios', 'bdos', 'bdoshl'):
+        return e[1] + '(%s)' % ','.join(self.bdosarg(x, i) for i, x in enumerate(e[2]))
+    if k == 'sfn' and e[1] == 'paramstr':
+        return 'paramstr(%s)' % self.pe(e[2][0])
+    return _pe_prev(self, e, want, prec)
+
+
+Gen.pe = pe3
+
+
+def tyof3(self, e):
+    k = e[0]
+    if k in ('rv', 'rk', 'rfn', 'rbin'): return 'r'
+    if k == 'bin' and e[1] == 'in': return 'b'
+    if k == 'fn' and e[1] in ('eof', 'eoln', 'seekeof', 'seekeoln'): return 'b'
+    return _tyof_prev(self, e)
+
+
+Gen.tyof = tyof3
+
+
+def pstmt3(self, s, ind, labels):
+    pad = '  ' * ind
+    if s[0] == 'assign' and s[2][0] == 'real':
+        return [pad + '%s := %s;' % (self.lval(s[2][1], 0), self.rexpr(s[3]))]
+    if s[0] == 'assign' and s[2][0] == 'set':
+        return [pad + '%s := %s;' % (self.lval(s[2][1], 0), self.setexpr(s[3]))]
+    if s[0] == 'fcall' and s[2] == 'str':
+        v, w = s[3][0], s[3][1]
+        x = self.pe(v) + (':' + self.pe(w) if not (w[0] == 'k' and w[1] == 0) else '')
+        return [pad + 'str(%s,%s);' % (x, self.lval(s[3][2], 0))]
+    if s[0] == 'fcall' and s[2] == 'strr':
+        v, w, d = s[3][0], s[3][1], s[3][2]
+        return [pad + 'str(%s:%s:%s,%s);' % (self.rexpr(v), self.pe(w), self.pe(d), self.lval(s[3][3], 0))]
+    if s[0] == 'fcall' and s[2] == 'val':
+        return [pad + 'val(%s,%s,%s);' % (self.pe(s[3][0], 's'), self.lval(s[3][1], 0), self.lval(s[3][2], 0))]
+    if s[0] == 'fcall' and s[2] == 'insert':
+        return [pad + 'insert(%s,%s,%s);' % (self.pe(s[3][0], 's'), self.lval(s[3][1], 0), self.pe(s[3][2]))]
+    if s[0] == 'fcall' and s[2] in ('bios', 'bdos'):
+        return [pad + s[2] + '(%s);' % ','.join(self.bdosarg(x, i) for i, x in enumerate(s[3]))]
+    if s[0] == 'write':
+        pass
+    return _pstmt_prev(self, s, ind, labels)
+
+
+Gen.pstmt = pstmt3
+CMPOPS = {'=', '<>', '<', '<=', '>', '>='}
+
+
+_pstmt_prev2 = Gen.pstmt
+
+
+def pstmt4(self, s, ind, labels):
+    if s[0] == 'blockcopy':
+        pad = '  ' * ind
+        if s[2][0] == 'lit':
+            lit = s[2][1]
+            if s[4] == len(lit) and lit and lit[0] == len(lit) - 1:      # Pascal-String-Literal (Laengenbyte)
+                return [pad + '%s := %s;' % (self.lval(s[3], 0), pstr(lit[1:]))]
+            if s[3][0] == 'k':                                          # Ziel an absoluter Adresse: absolute-Variable (Char-Array)
+                key = (s[3][1], -s[4])
+                if key not in self.absvars: self.absvars[key] = self.nm('abs')
+                return [pad + '%s := %s;' % (self.absvars[key], pstr(lit))]
+            dst = self.lval(s[3], 0)
+            return [pad + '%s := %s;' % (dst, pstr(lit))]                # Literal an Char-Array: gleiche Blockkopie
+        self.nofield = True
+        try: return [pad + '%s := %s;' % (self.lval(s[3], 0), self.lval(s[2], 0))]
+        finally: self.nofield = False
+    return _pstmt_prev2(self, s, ind, labels)
+
+
+Gen.pstmt = pstmt4
+
+
+Gen.fioelems = {}
+
+
+def ofiletype(self, v):
+    info = self.fileinfo.get(v.addr, set())
+    sizes = [m[1] for m in info if isinstance(m, tuple) and m[2] is not None and m[1] == 'O']
+    for name, mode, sz in info:
+        if sz is not None and sz[0] == 'k':
+            n = sz[1]
+            if n > 2:
+                for w in self.fioelems.get(v.addr, []):
+                    if w.rec is not None and w.size == n: return w.rec.name
+                for w in self.fioelems.get(v.addr, []):                                  # Variable um Fuellbytes laenger als das Dateielement
+                    if w.rec is not None and w.size in (n, n + 1) and w.kind == 'recvar': return w.rec.name
+                for w in self.vars.values():
+                    if w.kind in ('recvar',) and w.rec is not None and w.size == n: return w.rec.name
+                return 'array[1..%d] of byte' % n
+            return {1: 'byte', 2: 'integer'}.get(n, 'integer')
+    return 'integer'
+
+
+Gen.ofiletype = ofiletype
+
+
+def recfieldtype(self, r, off):
+    """Typ eines Byte-Feldes: char/boolean, wenn ueber einen with-/var-Zugriff so benutzt."""
+    for key, t in self.sub.items():
+        if isinstance(key, tuple) and key[0] == 'w' and key[2] == off:
+            rr = self.withrec.get(key[1]) or self.vrecs.get(key[1])
+            if rr is r: return t
+    return None
+
+
+Gen.recfieldtype = recfieldtype
+
+
+def rec_lines(self, r):
+    out = ['  %s = record' % r.name]
+    sf = getattr(r, 'sfields', {})
+    offs = sorted(r.fields)
+    pos = 0
+    for i, off in enumerate(offs):
+        if off > pos: out.append('    %s: array[1..%d] of byte;' % (self.nm('pad'), off - pos))
+        sz = r.fields[off]
+        fn = self.fieldname(r, off)
+        nxt = offs[i + 1] if i + 1 < len(offs) else None
+        if off in getattr(r, 'subrecs', {}):
+            out.append('    %s: %s;' % (fn, r.subrecs[off].name)); sz = r.fields[off]
+        elif off in getattr(r, 'filefields', ()):
+            out.append('    %s: file;' % fn); sz = 48
+        elif off in getattr(r, 'rawfields', {}):
+            sz = r.rawfields[off]; out.append('    %s: array[0..%d] of byte;' % (fn, sz - 1))
+        elif off in sf:
+            ml = sf[off] if sf[off] > 0 else ((nxt - off - 1) if nxt else 20)
+            ml = min(255, max(1, ml))
+            out.append('    %s: string[%d];' % (fn, ml)); sz = ml + 1
+        elif off in getattr(r, 'arrfields', {}):
+            av = r.arrfields[off]; out.append('    %s: %s;' % (fn, self.tname(av))); sz = av.size
+        elif off in getattr(r, 'ptrfields', {}): out.append('    %s: %s;' % (fn, r.ptrfields[off].ptrname))
+        elif sz == 2: out.append('    %s: integer;' % fn)
+        elif sz == 1:
+            t = self.recfieldtype(r, off)
+            out.append('    %s: %s;' % (fn, {'c': 'char', 'b': 'boolean'}.get(t, 'byte')))
+        else:
+            n = max(1, (nxt - off) if nxt else 1)
+            out.append('    %s: array[1..%d] of byte;' % (fn, n)); sz = n
+        pos = off + sz
+    if r.size and r.size > pos: out.append('    %s: array[1..%d] of byte;' % (self.nm('pad'), r.size - pos))
+    out.append('  end;')
+    return out
+
+
+Gen.rec_lines = rec_lines
