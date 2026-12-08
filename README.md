@@ -4,6 +4,8 @@ Dokumentation: [Benutzerhandbuch](doku/BENUTZERHANDBUCH.md) · [Funktionsweise](
 
 Ziel: aus TP-COM-Dateien Pascal-Quelltext erzeugen, der mit Turbo Pascal wieder denselben Maschinencode liefert.
 
+Alles hier stammt von - claude sonnet 5.5 -
+
 ## Aufruf
 
 ```
