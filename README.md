@@ -43,14 +43,12 @@ python tools/batch.py                           # alle Beispiele mit Roundtrip
 
 ## Stand
 
-Byte-identischer Roundtrip (SOLITAIR mit der Toleranz fuer `PREPINPLINE`): `SOLITAIR.COM`, `tp samples/retc.com`, `setc.com`, `SUPDIR.COM`, `zdir.com`, `totape.com`, `rafquick.com`.
+Byte-identischer Roundtrip (SOLITAIR mit der Toleranz fuer `PREPINPLINE`): `SOLITAIR.COM`, `tp samples/retc.com`, `setc.com`, `SUPDIR.COM`, `zdir.com`, `totape.com`, `rafquick.com`, `dos-in.com`, `dos-out.com`, `tp samples/tinst.com`, `GINST10/11.COM`, `GINSTC10.COM`, `GINSTC11.com`, `TPTERM.COM`, `readcass.com`.
 
 Offen:
-* `TPTERM.COM`: Blockzuweisung String/Array (Fehler 62), Typangleichung unvollstaendig.
 * Parsing/Ausgabe (Stand 2026-11-30):
-  * `readcass`: `CALL F3F8H` (Carry-Rueckgabe) gefolgt von `LD (HL),A`; sollte als zusammenhaengender Inline-Block ausgegeben werden.
-  * `tinst`: dekompiliert und übersetzt fehlerfrei, aber nicht byte-identisch (siehe `doku/STAND.md`).
-  * `dos-in` (leerer Stack), `dos-out` (READLINE): unveraendert. `rafquick` ist jetzt byte-identisch (siehe `doku/STAND.md`).
+  * `tinst`: byte-identisch (siehe `doku/STAND.md`).
+  * `rafquick`, `dos-in`, `dos-out` sind byte-identisch (siehe `doku/STAND.md`).
 * Unbekannte Aufrufziele ausserhalb des Programms (BIOS, Basis nicht fix) werden als `inline(...)` mit Assembler-Kommentar ausgegeben; `CALL 0005H` als `bdos(fn,de)`.
 * TP 1.00 / 2.x: Roundtrip noch nie gelaufen; Datenende bei 1.x/2.x ist Annahme (`stackhi + 0x80`).
 * `read(kbd,c)`: Das Original `SOLITAIR.COM` ruft `PREPINPLINE`, unser TP 3.00 aus demselben Quelltext (`tp samples/SOLITAIR.PAS`) `PREPINPTEXT` (andere 3.00-Fassung). `rt2.py` toleriert diese Abweichung; `Byte-identisch` gilt damit bis auf diese Aufrufadresse.

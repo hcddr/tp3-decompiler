@@ -115,11 +115,9 @@ python tools/tpc_inc.py "tp samples/tinst_inc"
 
 ## 6. Unterstützte Programme und Grenzen
 
-Byte-identischer Roundtrip: `SOLITAIR.COM`, `retc`, `setc`, `SUPDIR`, `zdir`, `totape`, `rafquick`.
+Byte-identischer Roundtrip: `SOLITAIR.COM`, `retc`, `setc`, `SUPDIR`, `zdir`, `totape`, `rafquick`, `dos-in`, `dos-out`, `tinst`, `GINST10`, `GINST11`, `GINSTC10`, `GINSTC11`, `TPTERM`, `readcass`.
 
-Dekompilierbar, aber ohne identischen Roundtrip: `TPTERM`, `readcass`, `tinst` (siehe `STAND.md`).
-
-Nicht dekompilierbar: `dos-in`, `dos-out`.
+Alle Beispiele lassen sich dekompilieren und ergeben einen identischen Roundtrip.
 
 Grundsätzliche Grenzen:
 

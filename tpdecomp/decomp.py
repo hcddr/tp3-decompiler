@@ -94,7 +94,13 @@ class Decompiler:
 
     constlo = 0
     topconst = None
+
+    @property
+    def topoff(self):
+        """Abstand der ersten Variablen unter dem Datenende: TP 1.x/2.x 0x84, TP 3.x 0x88 (durch Probekompilierung ermittelt)."""
+        return 0x84 if self.ver.major < 3 else 0x80 + self.reserve
     skipspans = ()
+    reserve = 8                                                                    # Reserve je Prozedur (TP 3: 2 * {$W n})
     consthi = 0
 
     # ------------------------------------------------------------------
@@ -116,6 +122,8 @@ class Decompiler:
                 self.skipspans = tuple(self.skipspans) + ((p + 3, d),); p = d; continue
             if p not in self.calltargets and self.is_dead_proc(p):          # nicht aufgerufene Prozedur (beginnt mit Code, endet mit RET vor der naechsten Prozedur)
                 self.calltargets = set(self.calltargets) | {p}
+            if m[p] == 0xC9 and p not in self.calltargets and self.procs and any(q.end == p for q in self.proclist) and self.is_item_boundary(self.proclist[-1].items, p - 1) is False:
+                self.calltargets = set(self.calltargets) | {p}                   # nicht aufgerufene leere Prozedur (ein einzelnes RET hinter einer Prozedur)
             if p not in self.calltargets:                       # eingebettete Konstanten bis zur naechsten Prozedur
                 nx = min([c for c in self.calltargets if p < c < self.main_start] or [self.main_start])
                 self.skipspans = tuple(self.skipspans) + ((p, nx),); self.topconst.append((p, nx)); p = nx; continue
@@ -130,12 +138,38 @@ class Decompiler:
         return self.RTL.get(self.w(a + 1)) if self.m[a] == 0xCD else None
 
     def is_dead_proc(self, p):
-        """Nicht aufgerufene Prozedur: erster Befehl ist ein Prozedur-Opcode (CALL RTL), und bis zur naechsten Prozedur steht ein RET."""
+        """Nicht aufgerufene Prozedur/Funktion (Unterprogramm, das der Quelltext nie benutzt).  Erkennung ohne Aufrufer:
+        * Prozedur mit Parametern:  POP IY (FD E1) ... und bis zur naechsten bekannten Prozedur steht als letzter Befehl ein RET
+        * Funktion ohne Parameter, deren Rumpf mit CALL <RTL> / LD HL,nn beginnt, auf RET endet
+        Eingebettete Daten beginnen dagegen nicht mit einem plausiblen Prozedurprolog."""
         m = self.m
         nx = min([c for c in self.calltargets if p < c < self.main_start] or [self.main_start])
         if nx - p < 4 or m[nx - 1] != 0xC9: return False
-        if m[p] != 0xCD or self.w(p + 1) not in self.RTL: return False
-        return self.RTL[self.w(p + 1)] in ('MEMAVAIL', 'MAXAVAIL')
+        if self.at(p, 0xFD, 0xE1): return self.plausible_code(p, nx)           # Parameterprolog
+        if m[p] == 0xCD and self.w(p + 1) in self.RTL and self.RTL[self.w(p + 1)] in ('MEMAVAIL', 'MAXAVAIL'): return True
+        if m[p] == 0x21 and self.plausible_code(p, nx): return True             # LD HL,nn ...: Funktion ohne Parameter (z.B. Real-Ergebnis)
+        return False
+
+    def addr_use(self, t):
+        """Wird t als Prozedurzeiger benutzt, also LD HL,t gefolgt von LD (var),HL oder PUSH HL (nicht Teil eines String-/Datenliterals)?"""
+        m = self.m
+        for a in range(self.first, self.codeend - 3):
+            if m[a] == 0x21 and self.w(a + 1) == t and (m[a + 3] == 0x22 or m[a + 3] == 0xE5) and self.isdata_ref(a):
+                return True
+        return False
+
+    def isdata_ref(self, a):
+        return not any(lo <= a < hi for lo, hi in self.skipspans)
+
+    def plausible_code(self, p, end):
+        """Laesst sich [p, end) linear als Z80-Code zerlegen, ohne dass undefinierte Befehle vorkommen, und endet auf RET?"""
+        from z80dis import dis
+        a = p
+        while a < end:
+            n, t, tg, k = dis(self.m, a)
+            if t.startswith('DB ') or n <= 0: return False
+            a += n
+        return a == end
 
     def data_jump(self, p):
         """JP vorwaerts, hinter dem keine aufgerufene Prozedur beginnt: eingebettete Daten."""
@@ -162,6 +196,20 @@ class Decompiler:
         self.calltargets = set(t for a in range(pc, self.codeend) if m[a] == 0xCD
                                for t in [self.w(a + 1)] if pc <= t < self.codeend)
         self.const_end = min(targets) if targets else self.main_start
+        # Prozeduren, die nur ueber ihre Adresse benutzt werden (addr(p), Prozedurzeiger): LD HL,nn auf einen Code-Anfang hinter einem RET
+        cand = set()
+        for a_ in range(pc, self.codeend - 2):
+            if m[a_] == 0x21 and ((m[a_ + 3] == 0x22 and self.w(a_ + 4) >= self.datalo) or (m[a_ + 3] == 0xE5 and self.w(a_ + 1) > self.const_end and self.w(a_ + 1) < self.main_start and (m[self.w(a_ + 1) - 1] in (0xC9, 0x3A) or (self.w(a_ + 1) - 3 >= self.first and m[self.w(a_ + 1) - 3] == 0xC3 and self.w(self.w(a_ + 1) - 2) > self.w(a_ + 1) and m[self.w(self.w(a_ + 1) - 2) - 1] == 0xC9))) or (m[a_ + 3] == 0x22 and self.w(a_ + 4) >= self.datalo)):
+                t_ = self.w(a_ + 1)
+                if self.const_end < t_ < self.main_start and t_ not in self.calltargets and t_ not in self.RTL and (m[t_ - 1] == 0xC9 or (m[t_ - 3] == 0xC3 and self.w(t_ - 2) > t_) or self.at(t_ - 3, 0xC3)) and t_ not in self.RTL:
+                    cand.add(t_)
+        cand = set(c for c in cand if c in self.calltargets or m[c - 1] == 0xC9 or self.at(c - 3, 0xC3))
+        if cand:
+            allt = sorted(self.calltargets | cand | {self.main_start})
+            for t_ in sorted(cand):
+                nx_ = min(c for c in allt if c > t_)
+                if nx_ - t_ >= 2 and m[nx_ - 1] == 0xC9 and self.plausible_code(t_, nx_) and self.addr_use(t_):
+                    self.calltargets = set(self.calltargets) | {t_}
         # Aufrufe aus Prozeduren heraus auf noch spaetere Prozeduren: nur Mindestwert zaehlt
         if self.const_end > pc:
             self.constlo = pc
@@ -172,6 +220,18 @@ class Decompiler:
             if pc < t < self.consthi and m[self.consthi - 1] == 0xC9 and m[t] in (0xCD, 0x21, 0x2A, 0x3A, 0x01, 0x11, 0xFD, 0xE1, 0xC5, 0xD5, 0xE5, 0xAF, 0x3E, 0x06):
                 self.consthi = t
                 self.const_end = t                                  # ab hier beginnt (nicht aufgerufener) Code: als Prozedur parsen
+            else:
+                # Nicht aufgerufene MEMAVAIL-/MAXAVAIL-Hilfen (CALL MEMAVAIL; LD (nn),HL; LD HL,(nn); RET) am Ende des Bereichs: Konstanten enden davor
+                st = None
+                for a in range(self.consthi - 1, pc, -1):
+                    if m[a] == 0xCD and self.RTL.get(self.w(a + 1)) in ('MEMAVAIL', 'MAXAVAIL') and m[a + 3] == 0x22 and m[a + 6] == 0x2A and m[a + 9] == 0xC9:
+                        st = a
+                    elif st is not None and m[a] != 0xC9: break
+                    elif st is not None and m[a] == 0xC9: continue
+                if st is not None and st > pc:
+                    # Funktionen enden teils mit zwei RET (Real-Ergebnis); ein einzelnes C9 direkt vor dem Code gehoert nicht zu den Konstanten
+                    self.consthi = st
+                    self.const_end = st
         else:
             self.constlo = self.consthi = 0
 

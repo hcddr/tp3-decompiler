@@ -18,6 +18,7 @@ def decompile(data, name='prog'):
     g.arrconsts = {}
     g.litconsts = {}
     g.resname = {}
+    g.early_embedded = {}; g.early_hidden = set()
     g.structure_all()
     g.prepare()
     g.run_analysis()
@@ -34,6 +35,14 @@ def decompile(data, name='prog'):
     for a in list(g.varsz): g.varrec(a)
     g.infer_types()
     g.build_vars()
+    if dc.ver.major >= 2:                                                       # {$W n} am Programmanfang: oberste globale Variable endet bei stackhi - 2*n
+        ge_ = [v.addr + (v.size or 1) for v in g.vars.values() if v.owner is None and not v.iscon and v.role == 'var' and dc.datalo <= v.addr < dc.stackhi]
+        if True:                                                             # auch Kopf der ersten Prozedur der obersten Ebene
+            tp_ = [max(a + s for a, s in (([(p_.resaddr, p_.ressize)] if p_.isfunc else []) + list(p_.params))) for p_ in dc.proclist if p_.parent is None and (p_.isfunc or p_.params)]
+            ge_ = ge_ + [max(tp_)] if tp_ and max(tp_) <= dc.stackhi else ge_
+        if ge_ and (dc.stackhi - max(ge_)) in (0, 2, 4, 6, 8):
+            dc.reserve = g.reserve = g.curW = dc.stackhi - max(ge_)
+            g.firstW = g.reserve
     g.size_blobs()
     g.unify_copies()
     import ptrs; g.ptrrecs = []; ptrs.analyse_ptrs(g)
@@ -141,6 +150,7 @@ def decompile(data, name='prog'):
             v.rec = r; v.kind = 'recvar'
     # Record-Wertparameter: innere Variablen werden Felder; Typ = Elementtyp eines passenden Arrays
     g.embedded = {}
+    g.embedded.update(g.early_embedded)
     for pr in dc.proclist:
         for (a, sz) in pr.params:
             pv = g.vars.get(a)
@@ -165,6 +175,154 @@ def decompile(data, name='prog'):
             v = g.vars.get(a)
             if v is not None and v.kind in ('b1', 'blob', 'fill', 'arr'):
                 v.kind = 'str'; v.maxlen = v.size - 1; v.dims = None
+    # Ziele von Blockkopien aus 'fester Basis + Index*n' (absolutes Array): gleicher benannter Typ wie das absolute Array
+    from pasgen import analyze_addr as _an0, split_stride as _ss0
+    g.absarrdst = set()
+    for src_, dst_, n_ in g.copies:
+        if src_[0] not in ('lit', 'adr') and dst_[0] == 'adr' and dst_[1] in g.vars:
+            b0_, t0_, o0_ = _an0(src_)
+            if b0_[0] == 'k' and len(t0_) == 1 and not o0_ and _ss0(t0_[0])[0] == n_: g.absarrdst.add(dst_[1])
+        if src_[0] == 'adr' and src_[1] in g.vars and dst_[0] == 'add' and n_ > 2:                      # Variable -> absolutes Array-Element
+            b1_, t1_, o1_ = _an0(dst_)
+            if b1_[0] == 'k' and t1_: g.absarrdst.add(src_[1])
+    g.mergedrec = {}
+    # Felder von Records, die ueber ein absolutes Array angesprochen werden: Zeichentyp aus der zugehoerigen Variable uebernehmen
+    for k_, t_ in list(g.sub.items()):
+        pass
+    # Blockkopie Variable -> Array-Element (arr[i] := v), wobei v + folgende Variablen genau die Elementgroesse n fuellen: die Variablen bilden einen Record
+    for src_, dst_, n_ in g.copies:
+        if dst_[0] == 'add' and src_[0] == 'adr' and src_[1] in g.vars:
+            b1, t1, o1 = analyze_addr(dst_)
+            if not (b1[0] == 'adr' and b1[1] in g.vars and g.vars[b1[1]].kind == 'arr' and g.vars[b1[1]].rec is not None and len(t1) == 1): continue
+            av = g.vars[b1[1]]; r = av.rec; base = src_[1]
+            parts = sorted(a for a in g.vars if base <= a < base + n_ and a not in g.early_hidden)
+            if len(parts) < 1 or any(g.vars[a].role != 'var' for a in parts): continue
+            last = max(parts)
+            if last + max(g.vars[last].size or 1, 1) > base + n_: continue                        # Variable ragt ueber das Element hinaus: kein Record
+            if len(parts) == 1 and g.vars[base].kind != 'str': continue
+            offs = {}
+            for a in parts:
+                v = g.vars[a]; off = a - base
+                sz = max(v.size or 1, 1)
+                if v.kind == 'str': r.fields[off] = sz; r.sfields = dict(getattr(r, 'sfields', {})); r.sfields[off] = sz - 1
+                else: r.fields[off] = sz
+            # Arrayelement hat jetzt die Felder; ueberzaehlige alte Felder (innerhalb belegter Bereiche) entfernen
+            for o2 in sorted(r.fields):
+                for o3 in list(r.fields):
+                    if o3 > o2 and o3 < o2 + (r.fields[o2] if o2 not in getattr(r, 'sfields', {}) else r.sfields[o2] + 1) and o3 not in [a - base for a in parts]: pass
+            r.size = n_
+            if len(parts) > 1:
+                r.srcaddrs = {a - base: (a,) for a in parts}
+                g.elemsrc = getattr(g, 'elemsrc', {}); g.elemsrc[(base, n_)] = (r, parts)
+                # Die Variablen bilden zusammen eine Variable vom Elementtyp (Record): erste Variable traegt den Record, die uebrigen sind Felder
+                if base not in g.mergedrec:
+                    for a in parts[1:]:
+                        g.early_embedded[a] = (g.vars[base], a - base); g.early_hidden.add(a)
+                        g.embedded[a] = (g.vars[base], a - base); g.hidden.add(a)
+                    g.vars[base].kind = 'recvar'; g.vars[base].rec = r; g.vars[base].size = n_; g.vars[base].dims = None; g.vars[base].maxlen = None
+                    g.mergedrec[base] = r
+    # Blockkopie aus/in feste Basis + Index*n von/nach einer Variablen v der Groesse < n: die Variablen v .. v+n-1 sind ein Record (z.B. CP/M-Verzeichniseintrag)
+    from pasgen import analyze_addr as _an, split_stride as _ss
+    def _absarr(x):
+        b0_, t0_, o0_ = _an(x)
+        return b0_[0] == 'k' and len(t0_) >= 1 and _ss(t0_[0])[0] in (16, 32, 64, 128)
+    for src_, dst_, n_ in g.copies:
+        var_, other_ = (None, None)
+        if src_[0] == 'adr' and src_[1] in g.vars and _absarr(dst_): var_ = src_[1]
+        elif dst_[0] == 'adr' and dst_[1] in g.vars and src_[0] not in ('lit', 'adr') and _absarr(src_): var_ = dst_[1]
+        if var_ is not None and n_ > 2:
+            if True:
+                base = var_
+                dst_or_src_base = _an(dst_ if src_[0] == 'adr' else src_)[0][1]
+                parts = sorted(a for a in g.vars if base <= a < base + n_ and a not in g.hidden)
+                if len(parts) > 1 and all(g.vars[a].role == 'var' and g.vars[a].owner is g.vars[base].owner for a in parts):
+                    r = Rec(); r.size = n_
+                    for a in parts:
+                        v = g.vars[a]; off = a - base
+                        if v.kind == 'arr' and v.dims and len(v.dims) == 1 and v.ekind in ('b1', None): r.fields[off] = v.size
+                        else: r.fields[off] = v.size
+                    # Feldgrenzen aus den direkten Zugriffen auf das absolute Array nachziehen: Byte-Zugriff ohne Indexterm am Offset o ist ein eigenes Feld der Groesse 1
+                    cuts = set()
+                    for pr_, st_ in g.blocks():
+                        def cf(x):
+                            if x[0] in ('ld1', 'ind') and x[1][0] == 'add':
+                                b2, t2, o2 = _an(x[1])
+                                if b2[0] == 'k' and len(t2) == 1 and _ss(t2[0])[0] == n_ and x[0] == 'ld1': cuts.add(o2); cuts.add(o2 + 1)
+                        walk(st_, cf)
+                    single = set()
+                    allow_single = False                                                              # Abtrennung zu unsicher (bricht Indexzugriffe auf dasselbe Feld), vorerst aus
+                    for pr_, st_ in g.blocks():
+                        def cf2(x):
+                            if x[0] in ('ld1', 'ind') and x[1][0] == 'add':
+                                b2, t2, o2 = _an(x[1])
+                                if b2[0] == 'k' and len(t2) == 1 and _ss(t2[0])[0] == n_: single.add(o2)
+                        walk(st_, cf2)
+                    cuts = (set(single) | {o + 1 for o in single}) if allow_single else set()
+                    cuts = {c_ for c_ in cuts if c_ in single or c_ - 1 in single}
+                    for c_ in sorted(cuts):
+                        if c_ not in r.fields:
+                            under = max([o for o in r.fields if o < c_] or [None]) if any(o < c_ for o in r.fields) else None
+                            if under is not None and under + r.fields[under] > c_:
+                                tail = under + r.fields[under] - c_
+                                r.fields[under] = c_ - under
+                                if c_ in single: r.fields[c_] = 1
+                                else: r.fields[c_] = tail
+                                if c_ in single and tail > 1: r.fields[c_ + 1] = tail - 1
+                                if r.fields[under] <= 0: del r.fields[under]
+                            elif c_ in single: r.fields[c_] = 1
+                    # Einzelbyte-Felder, die urspruenglich Teil eines Zeichen-Arrays waren (z.B. erstes Zeichen des Namens), bleiben Zeichen
+                    r.charfields = set()
+                    for a in parts:
+                        v_ = g.vars[a]
+                        if g.sub.get(('e', a, 0)) == 'c' or g.sub.get(a) == 'c':
+                            for c_ in (a - base, a - base + 1):
+                                if r.fields.get(c_) == 1 and any(o2 < c_ <= o2 for o2 in ()) is False and c_ - (a - base) < (v_.size or 1): r.charfields.add(c_)
+                    # Direkte Zugriffe auf das absolute Array bestimmen das Feldlayout (CP/M-Eintrag: Byte 0, Name ab 1, Typ ab 9, ...):
+                    # ohne weiteren Indexterm = Einzelbyte-Feld, mit Indexterm = Array ab diesem Offset bis zum naechsten Feldanfang
+                    ab_single, ab_arr = set(), set()
+                    for pr_, st_ in g.blocks():
+                        def cf3(x):
+                            if x[0] in ('ld1', 'ind') and x[1][0] == 'add':
+                                b3, t3, o3 = _an(x[1])
+                                if b3[0] == 'k' and t3 and _ss(t3[0])[0] == n_ and not g.ismem(b3[1]):
+                                    (ab_single if len(t3) == 1 else ab_arr).add(o3)
+                        walk(st_, cf3)
+                    # Zugriffe auf die Variable selbst (var[i], var[i] am Offset o): ebenfalls Feldanfang eines Arrays
+                    ab_var = set(); ab_vs = {}
+                    for pr_, st_ in g.blocks():
+                        def cf4(x):
+                            if x[0] in ('ld1', 'ind', 'ld2') and x[1][0] in ('add', 'adr', 'adjk'):
+                                b4, t4, o4 = _an(x[1])
+                                if b4[0] == 'adr' and base <= b4[1] < base + n_ and t4: ab_var.add(b4[1] - base + o4); ab_vs[b4[1] - base + o4] = _ss(t4[0])[0]
+                        walk(st_, cf4)
+                    ab_arr = ab_arr | ab_var
+                    if ab_single or ab_arr:
+                        # Feldanfaenge = Anfaenge der Variablen (urspruengliches Layout) + Anfaenge aus den direkten Zugriffen.  Ein Einzelbyte-Zugriff
+                        # ohne Index auf ein Feld, das an dieser Stelle auch ueber die Variable mit Index benutzt wird (ab_var), ist das erste Element des Arrays
+                        # und trennt kein eigenes Feld ab.
+                        ovl = {}
+                        for o_ in sorted(ab_var):
+                            oldsz = r.fields.get(o_) or max([r.fields[q] - (o_ - q) for q in r.fields if q <= o_ < q + r.fields[q]] or [1])
+                            if ab_vs.get(o_) == 2 and oldsz >= 4: ovl[o_] = ['int', oldsz // 2]
+                            elif o_ in ab_single and ab_vs.get(o_) == 1 and oldsz > 1: ovl[o_] = ['chr', oldsz]
+                        single_cut = {o for o in ab_single if o not in ab_var or ovl.get(o, ['', 0])[0] == 'chr'}
+                        starts = sorted(set(r.fields) | single_cut | {o + 1 for o in single_cut} | ab_arr | {o_ + z_ for o_, z_ in r.fields.items() if o_ + z_ < n_} | {0, n_})
+                        lay = {}
+                        for i_, o_ in enumerate(starts[:-1]):
+                            lay[o_] = starts[i_ + 1] - o_
+                        r.fields = lay
+                        r.absarrlayout = True
+                        r.arrfieldoffs = set(ab_arr) | {o for o in ab_var}; r.varidx = set(ab_var)
+                        r.overlay = ovl; r.ovnames = {}
+                        for o_, d_ in ovl.items():
+                            if d_[0] == 'chr': r.varidx.discard(o_); r.arrfieldoffs.discard(o_)                                        # Felder, die ueber einen Index angesprochen werden: immer array (nie integer)
+                    r.name = g.nm('rec'); g.recs.append(r)
+                    r.srcaddrs = {a - base: (a,) for a in parts}                                   # Feld -> urspruengliche Variablenadresse (fuer Elementtypen)
+                    for a in parts[1:]:
+                        g.embedded[a] = (g.vars[base], a - base); g.hidden.add(a)
+                        g.early_embedded[a] = (g.vars[base], a - base); g.early_hidden.add(a)
+                    g.vars[base].kind = 'recvar'; g.vars[base].rec = r; g.vars[base].size = n_; g.vars[base].dims = None
+                    g.mergedrec[base] = r
     # Literal-Blockkopien in ein Byte-Array: Elementtyp char, wenn alle Bytes druckbar sind
     for src, dst, n in g.copies:
         if src[0] == 'lit' and dst[0] == 'adr' and dst[1] in g.vars:
@@ -203,25 +361,55 @@ def decompile(data, name='prog'):
                         g.strfield.setdefault(ar[1], {})[0] = g.strfield.get(pa, {}).get(0, 255) if g.strfield.get(pa, {}).get(0, 0) else 255
                         chg2 = True
         for pr, st in g.blocks(): walk(st, spv)
+    # move(textdatei, andere, 176): die andere Variable ist ebenfalls eine Textdatei (Kopie des Dateipuffers)
+    def mvt(n):
+        if n[0] == 'fcall' and n[2] == 'move' and n[3][2][0] == 'k' and n[3][2][1] in (176, 48):
+            a, b_ = n[3][0], n[3][1]
+            if a[0] == 'adr' and b_[0] == 'adr' and a[1] in g.vars and b_[1] in g.vars:
+                va, vb = g.vars[a[1]], g.vars[b_[1]]
+                for x, y in ((va, vb), (vb, va)):
+                    if x.kind in ('text', 'file', 'ofile') and y.kind in ('arr', 'fill', 'blob', 'b1') and y.size in (176, 48):
+                        y.kind = x.kind; y.dims = None; y.rec = None
+    for pr, st in g.blocks(): walk(st, mvt)
     # Dateiparameter: Parameter, der als Dateivariable benutzt wird (write(p,..), read(p,..)) -> var p: text
     g.fileparam = {}
     def fvis(n):
         if n[0] in ('write', 'read') and n[2] is not None and n[2][0] == 'v' and len(n[2]) == 2: g.fileparam[n[2][1]] = 'text'
         if n[0] == 'fcall' and n[2] in ('seek', 'blockread', 'blockwrite', 'close', 'reset', 'rewrite', 'assign', 'erase') and n[3] and n[3][0][0] == 'v' and len(n[3][0]) == 2:
-            g.fileparam[n[3][0][1]] = 'file'                                    # untypisierte Datei (seek/blockread/...)
+            g.fileparam[n[3][0][1]] = 'ofile' if (isinstance(n[4], tuple) and n[4][0] == 'O' and n[4][1][0] == 'k') or g.fileparam.get(n[3][0][1]) == 'ofile' else 'file'      # untypisierte (seek/blockread/...) oder typisierte Datei (reset(f) mit Elementgroesse)
         if n[0] == 'fn' and n[1] in ('filesize', 'filepos') and n[2] and n[2][0][0] == 'v' and len(n[2][0]) == 2:
-            g.fileparam[n[2][0][1]] = 'file'
+            g.fileparam[n[2][0][1]] = g.fileparam.get(n[2][0][1]) or 'file'
     for pr, st in g.blocks(): walk(st, fvis)
     for pr in dc.proclist:
         for (a, sz) in pr.params:
             if a in g.fileparam and a in g.vars and a not in getattr(g, 'bufpars_set', ()):
-                g.vars[a].isvar = True; g.vars[a].kind = 'text' if g.fileparam[a] == 'text' else 'file'
+                g.vars[a].isvar = True; g.vars[a].kind = {'text': 'text', 'ofile': 'ofile'}.get(g.fileparam[a], 'file')
+                if g.fileparam[a] == 'ofile':
+                    for pr2, st2 in g.blocks():
+                        def fv2(n2, a=a):
+                            if n2[0] == 'fcall' and n2[3] and n2[3][0] == ('v', a) and isinstance(n2[4], tuple) and n2[4][0] == 'O': g.fileinfo.setdefault(a, set()).add((n2[2], 'O', n2[4][1]))
+                        walk(st2, fv2)
     g.fioelems = {}
     def evis(n):
-        if n[0] == 'fio' and n[2][0] == 'adr':
+        if n[0] == 'fio' and n[2][0] in ('adr', 'v'):
             for x in n[3]:
                 if x[0] == 'adr' and x[1] in g.vars: g.fioelems.setdefault(n[2][1], []).append(g.vars[x[1]])
     for pr, st in g.blocks(): walk(st, evis)
+    for fa_, ws_ in list(g.fioelems.items()):                                   # gelesene/geschriebene Variable kuerzer als das Dateielement: bis zur naechsten Variablen verlaengern
+        fsz_ = [x_[2] for x_ in g.fileinfo.get(fa_, set()) if isinstance(x_, tuple) and x_[2] is not None and x_[2][0] == 'k']
+        if not fsz_: continue
+        n_ = fsz_[0][1]
+        for w_ in ws_:
+            if w_.kind in ('str', 'fill', 'blob', 'b1', 'arr') and w_.rec is None and n_ > 2:
+                nxt_ = min([x_.addr for x_ in g.vars.values() if x_.addr > w_.addr] or [w_.addr + n_])
+                if w_.size < n_ and w_.addr + n_ <= nxt_: w_.size = n_; w_.maxlen = n_ - 1; w_.dims = None if w_.kind != 'arr' else w_.dims
+                other_ = [x_ for fa2_, ws2_ in g.fioelems.items() if fa2_ != fa_ for x_ in ws2_ if x_.rec is not None and x_.kind == 'recvar' and x_.size in (n_, n_ + 1)]
+                if other_ and w_.size in (n_, n_ + 1) and w_ is not other_[0]: w_.kind = 'recvar'; w_.rec = other_[0].rec; w_.dims = None; w_.size = n_; (setattr(w_.rec, 'size', n_) if w_.rec.size in (n_, n_ + 1) else None)
+    for fa_, ws_ in list(g.fioelems.items()):                                   # Record-Variable um ein Fuellbyte laenger als das Dateielement: Record bleibt Elementgroesse
+        fsz_ = [x_[2] for x_ in g.fileinfo.get(fa_, set()) if isinstance(x_, tuple) and x_[2] is not None and x_[2][0] == 'k']
+        for w_ in ws_:
+            if fsz_ and w_.kind == 'recvar' and w_.rec is not None and w_.size == fsz_[0][1] + 1 and w_.rec.size in (fsz_[0][1], fsz_[0][1] + 1):
+                w_.rec.size = fsz_[0][1]; w_.size = fsz_[0][1]
     for r in g.fioelems.values():
         for w in r:
             if w.kind in ('fill', 'blob', 'b1', 'arr') and w.rec is None:
@@ -255,7 +443,41 @@ def decompile(data, name='prog'):
     for pr, st in g.blocks(): walk(st, bvis)
     # Grosse Wertparameter (> 255 Byte): Record aus Feldern, die in der Prozedur ueber (Parameteradresse + Offset) benutzt werden
     g.bigpar = {}
+    # blockread/blockwrite (untypisierte Datei) mit konstanter Satzanzahl k: die Variable ist 128*k Byte gross; die darin liegenden Variablen sind ihre Felder (ein Record)
+    bsz = {}
+    def bwis(n):
+        if n[0] == 'fcall' and n[2] in ('blockread', 'blockwrite') and len(n[3]) == 3 and n[3][1][0] == 'adr' and n[3][2][0] == 'k' and n[3][1][1] in g.vars:
+            bsz[n[3][1][1]] = 128 * n[3][2][1]
+    for pr, st in g.blocks(): walk(st, bwis)
+    def w_sz(w, a): return 0
+    brec = {}
+    for a, n_ in sorted(bsz.items()):
+        parts = sorted(w for w in g.vars if a < w < a + n_ and w not in g.early_hidden and g.vars[w].role == 'var' and g.vars[w].owner is g.vars[a].owner)
+        if not parts or g.vars[a].rec is not None or g.vars[a].kind not in ('fill', 'arr', 'blob', 'b1', 'int'): continue
+        key = (n_, tuple(w - a for w in parts))
+        if key not in brec:
+            cands = [r_ for r_ in g.vrecs.values() if r_.size is None and r_.fields and max(r_.fields) < n_]
+            r = cands[0] if cands else Rec()
+            if not cands: r.name = g.nm('rec'); g.recs.append(r)
+            r.size = n_
+            r.sfields = dict(getattr(r, 'sfields', {}))
+            r.fields.setdefault(0, g.vars[a].size or 1)
+            for w in parts:
+                v = g.vars[w]; off = w - a
+                r.fields.setdefault(off, v.size or 1)
+                if v.kind == 'str' and v.size and v.size > 1: r.sfields.setdefault(off, v.size - 1)
+            for cs_, cd_, cn_ in g.copies:
+                for ca_ in (cs_, cd_):
+                    if ca_[0] == 'adr' and ca_[1] in parts and cn_ > 2 and w_sz(ca_[1], a) < cn_:
+                        r.fields[ca_[1] - a] = cn_
+            brec[key] = r
+        r = brec[key]
+        v0 = g.vars[a]
+        v0.kind = 'recvar'; v0.rec = r; v0.size = n_; v0.dims = None; v0.maxlen = None
+        for w in parts:
+            g.early_embedded[w] = (v0, w - a); g.early_hidden.add(w); g.embedded[w] = (v0, w - a)
     g.hidden = set()
+    g.hidden |= g.early_hidden
     for pr in dc.proclist:
         for (a, sz) in pr.params:
             if sz <= 255 or a not in g.vars: continue
@@ -395,8 +617,17 @@ def decompile(data, name='prog'):
         if n[0] == 'pcall':
             pr = dc.procs[n[2]]
             for (pa, ps), ar in zip(pr.params, n[3]):
-                if ar[0] == 'adr' and ar[1] in g.vars and g.vars[ar[1]].kind == 'recvar' and pa in g.vars and g.vars[pa].isvar:
+                if ar[0] == 'adr' and ar[1] in g.vars and g.vars[ar[1]].kind == 'recvar' and pa in g.vars and g.vars[pa].isvar and pa not in g.strargs:
                     g.vrecs[pa] = g.vars[ar[1]].rec
+    mixed_ = {}
+    def mvis(n):
+        if n[0] == 'pcall':
+            pr = dc.procs[n[2]]
+            for (pa, ps), ar in zip(pr.params, n[3]):
+                if ar[0] == 'adr' and ar[1] in g.vars: mixed_.setdefault(pa, set()).add(g.vars[ar[1]].kind)
+    for pr, st in g.blocks(): walk(st, mvis)
+    for pa_, ks_ in mixed_.items():
+        if 'str' in ks_ and 'recvar' in ks_: g.strargs.add(pa_)
     for pr, st in g.blocks(): walk(st, pvis)
     used = set(id(r) for r in g.vrecs.values()) | set(id(v.rec) for v in g.vars.values() if v.rec is not None)
     g.recs[:] = [r for r in g.recs if id(r) in used or getattr(r, 'ptrname', None)]
@@ -435,6 +666,7 @@ def decompile(data, name='prog'):
                 g.idxtop[sp] = top
                 g.arrconsts.setdefault(sp, g.nm('lit'))
     g.build_tree()
+    g.infer_procres()
     g.build_decls()
     g.assign_names()
     for pr in dc.proclist:
@@ -566,6 +798,14 @@ def decompile(data, name='prog'):
         if r is None: continue
         for o, sz in g.withacc.get(tmp, {}).items():
             if o not in r.fields and not any(o2 < o < o2 + (r.fields[o2] if r.fields[o2] else 1) for o2 in r.fields if o2 != o): r.fields[o] = sz if sz else 1
+    # Char-Array-Felder (LOADCHARARR): Feldtyp array of char
+    for ad_ in g.chararrs:
+        if ad_[0] == 'v' and len(ad_) == 2 and ad_[1] in g.withrec: g.withrec[ad_[1]].charfields = getattr(g.withrec[ad_[1]], 'charfields', None) or set(); g.withrec[ad_[1]].charfields.add(0)
+        if ad_[0] == 'adjk' and ad_[1][0] == 'v' and len(ad_[1]) == 2 and ad_[1][1] in g.withrec:
+            r_ = g.withrec[ad_[1][1]]
+            r_.chararrsz = getattr(r_, 'chararrsz', {}); r_.chararrsz[ad_[2]] = g.chararrs[ad_]
+            if not hasattr(r_, 'charfields') or r_.charfields is None: r_.charfields = set()
+            r_.charfields.add(ad_[2])
     # String-Felder (str/sv-Zugriffe) in with-Records, deren Record anderweitig entstanden ist
     for tmp, (addr, scope) in g.withmap.items():
         r = g.withrec.get(tmp)
@@ -573,6 +813,7 @@ def decompile(data, name='prog'):
         offs_ = sorted(r.fields)
         sf = dict(getattr(r, 'sfields', {}))
         for o, m in g.withstr[tmp].items():
+            if o in sf and m is not None and 0 < m < sf[o] and o in getattr(r, 'sfields', {}) and not g.withacc.get(tmp, {}).get(o): sf[o] = m; continue
             if g.withacc.get(tmp, {}).get(o) or o in sf or o in getattr(r, 'arrfields', {}) or r.fields.get(o, 0) > 2: continue
             if m is not None and m >= 0: sf[o] = m if m > 0 else 255
             else:
@@ -580,12 +821,18 @@ def decompile(data, name='prog'):
                 sf[o] = min(255, (nx[0] - o - 1) if nx else 255) or 1
         if sf: r.sfields = sf
     absdecl = [('  %s: array[0..%d] of char absolute $%X;' % (nm, -ml - 1, ad)) if ml < 0 else ('  %s: string[%d] absolute $%X;' % (nm, ml, ad)) for (ad, ml), nm in g.absvars.items()]
+    for (ad, sz), nm in g.absarrs.items():                                                       # absolutes Array aus Elementen der Groesse sz
+        rr = [r_ for r_ in getattr(g, 'mergedrec', {}).values() if r_.size == sz]
+        et = rr[0].name if rr else g.strtypes.setdefault('array[1..%d] of byte' % sz, g.nm('type'))
+        absdecl.append('  %s: array[1..%d] of %s absolute $%X;' % (nm, max(1, 0x4000 // max(sz, 1)) if False else 255, et, ad))
     if g.ptralias:
         pty = g.strtypes.setdefault('^byte', g.nm('type'))
         for a, (nm, isarr) in g.ptralias.items():
             v = g.vars[a]
             absdecl.append(('  %s: array[%d..%d] of %s absolute $%X;' % (nm, v.dims[0][0], v.dims[0][0] + v.dims[0][1] - 1, pty, a)) if isarr else '  %s: %s absolute $%X;' % (nm, pty, a))
-    absdecl += ['  %s: %s absolute $%X;' % (nm, 'array[1..36] of char' if t == 'arr' else ('byte' if t == 'b' else 'integer'), a) for (a, t), nm in g.absscal.items()]
+    for (a, t), nm in g.absscal.items():
+        if t == 'iarr': absdecl.append('  %s: array[%d..%d] of integer absolute $%X;' % (nm, g.iarrlo.get(a, 0), 255, a))
+        else: absdecl.append('  %s: %s absolute $%X;' % (nm, 'array[1..36] of char' if t == 'arr' else ('byte' if t == 'b' else 'integer'), a))
     recs = []
     def addrec(r, seen=()):                                    # Unterrecords vor ihren Aussen-Records
         if r in recs or r in seen: return
@@ -593,6 +840,7 @@ def decompile(data, name='prog'):
         recs.append(r)
     for r in g.recs: addrec(r)
     out = ['program %s;' % 'prog_1']
+    if dc.ver.major >= 2 and g.reserve != 8: out.append('{$W%d}' % (g.reserve // 2))
     if getattr(g, 'needv', False) and any(v.isvar and v.kind == 'str' or a in getattr(g, 'scalarpar', {}) and g.scalarpar[a] == 'str' for a, v in g.vars.items()): out.append('{$V-}')
     if recs:
         out.append('type')

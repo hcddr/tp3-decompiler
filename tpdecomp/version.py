@@ -3,7 +3,7 @@
 Erkennung (Offsets in der COM-Datei, Basisadresse 0100h):
   0103h: 34h,12h        -> TP 1.00
          CDh,ABh        -> TP 2.x/3.x  (Jahr-Ziffer bei 0116h: '4' = 2.x, '5' = 3.x)
-  0126h: 82h,41h = 2.00 ; 23h,41h = 2.01 ; A1h,42h = 3.00 ; 83h,42h = 3.01
+  0126h: 82h,41h = 2.00 ; 23h,41h = 2.01 ; A1h,42h = 3.00 ; 83h,42h / A2h,42h = 3.01
 Die Unterscheidung 2.00/2.01 ist in COM-Dateien nicht moeglich (gleiche Signatur); 2.01 aendert
 nur Mark/Release, MOD und Editor.  Bei 2.x wird deshalb '200' angenommen (Code identisch).
 """
@@ -24,7 +24,7 @@ def detect(data):
     if m[0x100] != 0xC3: raise ValueError('kein CP/M-Turbo-Pascal-Programm')
     if sig == b'\x34\x12': name = '100'
     elif sig == b'\xcd\xab':
-        name = {b'\x82\x41': '200', b'\x23\x41': '201', b'\xa1\x42': '300', b'\x83\x42': '301'}.get(e)
+        name = {b'\x82\x41': '200', b'\x23\x41': '201', b'\xa1\x42': '300', b'\x83\x42': '301', b'\xa2\x42': '301'}.get(e)
         if name is None:
             name = '200' if year == '4' else '300'
     else:

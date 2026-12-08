@@ -107,6 +107,10 @@ def analyze_addr(e):
         off += sum(S(t[1]) for t in kt); terms = [t for t in terms if t[0] != 'k']
     while base[0] == 'adjk' and base[1][0] in ('adr', 'v', 'ld2'):      # Feldoffset innerhalb der Summe
         off += base[2]; base = base[1]
+    if base[0] == 'adjk' and base[1][0] == 'add':                         # adjk ueber add(feste Basis, Index*n): Feldoffset + Terme der inneren Summe zusammenfuehren
+        ib, it, io = analyze_addr(base)
+        if ib[0] in ('k', 'adr', 'v'):
+            base = ib; terms = it + terms; off += io
     return base, terms, off
 
 
@@ -153,6 +157,14 @@ class Var:
 FILEFNS = ('seek', 'blockread', 'blockwrite', 'close', 'reset', 'rewrite', 'assign', 'erase', 'rename')
 
 
+def subst_v(n, a, b):
+    if isinstance(n, tuple):
+        if len(n) == 2 and n[0] == 'v' and n[1] == a: return ('v', b)
+        return tuple(subst_v(x, a, b) for x in n)
+    if isinstance(n, list): return [subst_v(x, a, b) for x in n]
+    return n
+
+
 class Rec:
     def __init__(self):
         self.fields = {}            # offset -> size
@@ -166,6 +178,7 @@ class Gen:
         self.dc = dc
         self.vars = {}
         self.cnt = {}
+        self.absarrs = {}; self.absarrdst = set()
         self.recs = []
         self.hints = {}
         self.withmap = {}       # tmp -> (addrexpr)
@@ -174,6 +187,7 @@ class Gen:
 
     def nm(self, p):
         self.cnt[p] = self.cnt.get(p, 0) + 1
+        while p == 'absarr' and '%s_%d' % (p, self.cnt[p]) in getattr(self, 'absarrs', {}).values(): self.cnt[p] += 1
         return '%s_%d' % (p, self.cnt[p])
 
     def isdata(self, a):
@@ -259,6 +273,12 @@ class Gen:
                         dep.add(stmts[q][2][1]); j = q; continue
                     if any(self.uses(stmts[q], t) for t in dep): j = q
                 body = self.conv(stmts[i + 1:j + 1])
+                wa = getattr(self, 'withaddr', None)
+                if wa is None: wa = self.withaddr = {}; self.vtcount = 0
+                if tmp in wa and wa[tmp] != s[3]:                       # dasselbe Temporaere fuer ein anderes with-Ziel: eigene virtuelle Nummer
+                    self.vtcount += 1; vt = 0x20000 + self.vtcount
+                    body = subst_v(body, tmp, vt); self.withtmps.add(vt); wa[vt] = s[3]; tmp = vt
+                else: wa.setdefault(tmp, s[3])
                 out.append(('with', s[1], s[3], tmp, body))
                 i = j + 1
                 continue
@@ -315,6 +335,7 @@ class Gen:
                 elif k in ('ld1', 'ld2'): self.noteref(n[1], 1 if k == 'ld1' else 2, pr)
                 elif k == 'ind': self.noteref(n[1], n[2], pr)
                 elif k == 'str': self.noteref(n[1], 0, pr, strmax=n[2])
+                elif k == 'sv' and len(n) > 2: self.noteref(n[1], n[2], pr); self.chararrs.setdefault(n[1], n[2])
                 elif k == 'sv': self.noteref(n[1], 0, pr, strmax=-1)
             walk(stmts, visit)
 
@@ -357,6 +378,7 @@ class Gen:
 
     svwhole = set()
     withstr = {}
+    iarrlo = {}
 
     def noteref(self, addr, size, scope, strmax=None):
         b, terms, off = analyze_addr(addr)
@@ -384,6 +406,7 @@ class Gen:
                 if strmax is not None: self.withstr.setdefault(b[1], {})[off] = max(strmax, self.withstr.get(b[1], {}).get(off, -1))
 
     withacc = None
+    chararrs = {}
     bufpar = set()
     bufptr = set()
     arrpar = {}
@@ -481,6 +504,13 @@ class Gen:
                         if not o2.frame and not h2 and o2.parent is not None and any(owner.get(x) is o2 and abs(x - a) <= 8 for x in addrs): break      # verschachtelt ohne Kopf: Nachbar-Lokale
                         o2 = o2.parent
                     owner[a] = o2
+        for a in addrs:                                                                    # Lokale einer parameterlosen verschachtelten Prozedur mitten im Variablenbereich der aeusseren = Variable der aeusseren
+            pr = owner[a]
+            if pr is None or pr.frame or pr.params or pr.isfunc or pr.parent is None or a in anchors: continue
+            par = pr.parent
+            if par.frame or not (par.params or par.isfunc): continue
+            pv_ = [x for x in addrs if owner[x] is par and x not in anchors and self.isdata(x)]
+            if pv_ and min(pv_) < a < max(pv_): owner[a] = par
         dataaddrs = [a for a in addrs if self.isdata(a)]
         glob = [a for a in dataaddrs if owner[a] is None]
         if glob:
@@ -572,7 +602,7 @@ class Gen:
             self.gapfix(v); return
         zero = any(isinstance(i, tuple) and i[0] == 'k' and i[1] == 0 for tl, size, off, sm in acc for s_, lo_, i in tl)                 # Laengenbyte [0] wird benutzt
         idx0 = zero and any(i[0] == 'v' or i[0] == 'fn' for tl, size, off, sm in acc for s_, lo_, i in tl) or             all(isinstance(i, tuple) and i[0] == 'k' and i[1] == 0 for tl, size, off, sm in acc for s_, lo_, i in tl)
-        if strides and idx0 and (ml is None or ml == v.size - 1) and a in self.svwhole and len(strides) == 1 and strides[0] == 1 and v.size and 2 < v.size <= 256:
+        if strides and (idx0 or (ml is not None and ml == v.size - 1)) and (ml is None or ml == v.size - 1) and (a in self.svwhole or (ml is not None and ml == v.size - 1 and len(strides) == 1 and strides[0] == 1 and v.size > 2)) and len(strides) == 1 and strides[0] == 1 and v.size and 2 < v.size <= 256:
             v.kind = 'str'; v.maxlen = v.size - 1; v.dims = None; return                # ganzer String-Zugriff (sv) auf Byte-Feld: string
         if not strides:
             if ml is not None:
@@ -638,6 +668,12 @@ def key_of(self, e):
     if e[0] in ('ld1',):
         try:
             b, terms, off = analyze_addr(e[1])
+            if b[0] == 'k' and terms and self.is_elemidx(terms[0]) and not self.ismem(b[1]):          # Feld eines absoluten Record-Arrays
+                rr_ = [r_ for r_ in getattr(self, 'mergedrec', {}).values() if r_.size == split_stride(terms[0])[0]]
+                if rr_ and getattr(rr_[0], 'absarrlayout', False):                                  # Feld = Feldanfang im Layout (alle Offsets desselben Feldes teilen den Typ)
+                    fo_ = max([o_ for o_ in sorted(rr_[0].fields) if o_ <= off] or [0])
+                    return ('ae', b[1], fo_)
+                return ('ae', b[1], off)
             if b[0] == 'adr': return ('e', b[1], off)
             if b[0] == 'v' and (b[1] in self.withtmps or b[1] in self.vrecs) and (not terms or len(terms) == 1): return ('w', b[1], off)      # Feld eines with/var-Records (auch Array-Element)
         except Exception: pass
@@ -654,6 +690,16 @@ def tyof(self, e):
     if k == 'b': return self.sub.get(e[1])
     if k == 'ld1':
         b9, t9, o9 = analyze_addr(e[1])
+        if b9[0] == 'k' and t9 and self.is_elemidx(t9[0]) and not self.ismem(b9[1]):                  # Byte in einem Feld eines absoluten Record-Arrays
+            for rr_ in getattr(self, 'mergedrec', {}).values():
+                if rr_.size == split_stride(t9[0])[0]:
+                    fo_ = max([o_ for o_ in sorted(rr_.fields) if o_ <= o9] or [0])
+                    if getattr(rr_, 'absarrlayout', False):                                   # Feldlayout aus den Zugriffen: Typ = Zeichen, wenn der Feldanfang aus einem Zeichen-Array stammt
+                        for o2_, aa_ in getattr(rr_, 'srcaddrs', {}).items():
+                            if o2_ <= fo_ < min([o3_ for o3_ in rr_.srcaddrs if o3_ > o2_] + [rr_.size]) and any(self.sub.get(('e', a_, 0)) == 'c' for a_ in aa_): return 'c'
+                        if rr_.fields.get(fo_, 1) == 1 and len(t9) == 1: return None
+                    for a_ in getattr(rr_, 'srcaddrs', {}).get(fo_, ()):
+                        if self.sub.get(('e', a_, 0)) == 'c' or self.sub.get(a_) == 'c': return 'c'
         if b9[0] in ('k', 'adr') and len(t9) == 1 and not o9 and t9[0][0] == 'pred' and not self.ismem(b9[1]): return 'c'      # absolute char-Array (feste Adresse im CP/M-Bereich)
         kk = self.key_of(e)
         if kk is not None and kk in self.sub: return self.sub[kk]
@@ -752,6 +798,7 @@ def infer_types(self):
                 if key is not None:
                     t = self.tyof(rhs)
                     if self.setsub(key, t): ch[0] = True
+                    if rhs[0] == 'fn' and self.sub.get(key) in ('c', 'b'): hint(rhs, self.sub[key])
                     if rhs[0] in ('b', 'ld1'):
                         rk = self.key_of(rhs)
                         if rk is not None and key in self.sub and rk not in self.sub:
@@ -817,7 +864,7 @@ Gen.infer_types = infer_types
 # =====================================================================================
 def size_blobs(self):
     """Groessen der nur ueber Adresse benutzten Variablen (Felder/Strings) aus Nachbarschaft."""
-    self.top = self.dc.datahi - 0x88
+    self.top = self.dc.datahi - self.dc.topoff
     vs = sorted(self.vars.values(), key=lambda v: v.addr)
     glob = [v for v in vs if self.isdata(v.addr)]
     for v in glob:
@@ -827,7 +874,9 @@ def size_blobs(self):
         if higher and v.owner is not None:
             # hoechste Variable der Prozedur? dann liegt der Reserve-Bereich darueber
             same = [w for w in higher if w.owner is v.owner and w.role == 'var']
-            if not same: nxt -= RESERVE
+            if not same:
+                o_ = v.owner
+                nxt -= (8 if (not o_.isfunc and not o_.params and o_ not in getattr(self, 'procres', {})) else self.res(o_))
         v.size = max(1, nxt - v.addr)
         sm = self.stracc.get(v.addr)
         if sm is not None and sm >= 0 and v.size < sm + 1 and v.addr not in self.arracc: v.size = sm + 1          # laenger als die Luecke: String bekannter Maximallaenge
@@ -841,7 +890,9 @@ def size_blobs(self):
             v.size = min(higher[0].addr if higher else end, end) - v.addr
             m_ = self.dc.m
             if v.addr in self.svwhole and 0 < m_[v.addr] and v.addr not in self.arracc and 1 + m_[v.addr] <= v.size + 1 and 1 + m_[v.addr] <= end - v.addr:
-                v.kind = 'str'; v.maxlen = m_[v.addr]; v.size = 1 + m_[v.addr]; v.dims = None; continue          # Pascal-String-Konstante
+                ml_ = m_[v.addr]; sm_ = self.stracc.get(v.addr)
+                if sm_ is not None and sm_ > ml_ and 1 + sm_ <= end - v.addr: ml_ = sm_          # Zielvariable laenger als der Inhalt (STORESTRING-Laenge)
+                v.kind = 'str'; v.maxlen = ml_; v.size = 1 + ml_; v.dims = None; continue          # Pascal-String-Konstante
             self.classify_blob(v)
 
 
@@ -895,11 +946,76 @@ def proc_high(self, pr):
         allv += [a + s for (a, s) in pr.params]
         return max(allv)
     sv = self.subtree_vars(pr)
-    if sv: return max(v.addr + v.size for v in sv) + RESERVE
+    if sv: return max(v.addr + v.size for v in sv) + self.res(pr)
     return None
 
 
 Gen.proc_high = proc_high
+Gen.reserve = 8
+Gen.procres = {}
+
+
+def res(self, pr):
+    """Reserve (Bytes) unter dem Kopf einer Prozedur: 2 * {$W n}; ohne Angabe 8."""
+    if pr is None: return self.reserve
+    if pr in self.procres: return self.procres[pr]
+    return max(self.reserve, 2 * self.withdepth(pr))
+
+
+def withdepth(self, pr):
+    """Anzahl der with-Variablen der Prozedur (je 2 Byte Reserve)."""
+    return sum(1 for t, (a, sc) in self.withmap.items() if sc is pr)
+
+
+Gen.withdepth = withdepth
+
+
+Gen.res = res
+
+
+def infer_procres(self):
+    """Reserve je Prozedur aus dem Abstand zwischen Kopf (niedrigste Parameteradresse) und der obersten darunter liegenden Variablen."""
+    self.procres = {}
+    for pr in self.dc.proclist:
+        hdr = ([pr.resaddr] if pr.isfunc else []) + [a for (a, s) in pr.params]
+        if not hdr: continue
+        below = [v.addr + (v.size or 1) for v in self.byown.get(pr, []) if v.addr not in self.hidden]
+        for c in self.children[pr]:
+            ch = ([(c.resaddr, c.ressize)] if c.isfunc else []) + list(c.params)
+            if ch: below.append(max(a + s for a, s in ch))
+            elif not c.isfunc and not self.children[c]:
+                ov_ = [v.addr + (v.size or 1) for v in self.byown.get(c, []) if v.addr not in self.hidden]
+                if ov_: below.append(max(ov_))
+        if below:
+            r = min(hdr) - max(below)
+            if r in (0, 2, 4, 6, 8): self.procres[pr] = r
+    # Prozeduren ohne Kopfdaten, aber mit Lokalen: oberste Lokale bekannter Groesse -> Luecke zur naechsthoeheren Variablen; sonst 8
+    for pr in self.dc.proclist:
+        if pr in self.procres or pr.isfunc or pr.params: continue
+        own = [v for v in self.byown.get(pr, []) if v.addr not in self.hidden]
+        if not own: continue
+        top = max(own, key=lambda v: v.addr)
+        if not top.size: continue
+        hi = [v.addr - (self.res(v.owner) if v.role in ('par', 'res') and v.owner is not None and v.addr == min([a_ for a_, s_ in ([(v.owner.resaddr, 0)] if v.owner.isfunc else []) + list(v.owner.params)]) else 0)
+              for v in self.vars.values() if v.addr >= top.addr + top.size and not v.iscon and v.owner is not pr and self.isdata(v.addr)]
+        if hi:
+            r = min(hi) - (top.addr + top.size)
+            if r in (0, 2, 4, 6, 8): self.procres[pr] = r
+    # Prozeduren ohne eigene Variablen: Abstand zum Kopf der naechsten Prozedur derselben Ebene (ohne Variable dazwischen)
+    for owner in [None] + list(self.dc.proclist):
+        sib = self.children[owner]
+        for i, pr in enumerate(sib[:-1]):
+            if pr in self.procres or self.byown.get(pr) or self.children[pr]: continue
+            hdr = ([pr.resaddr] if pr.isfunc else []) + [a for (a, s) in pr.params]
+            if not hdr: continue
+            nx = sib[i + 1]
+            nh = ([(nx.resaddr, nx.ressize)] if nx.isfunc else []) + list(nx.params)
+            if not nh: continue
+            r = min(hdr) - max(a + s for a, s in nh)
+            if r in (0, 2, 4, 6, 8) and not any(max(a + s for a, s in nh) <= v.addr < min(hdr) for v in self.vars.values() if v.role == 'var'): self.procres[pr] = r
+
+
+Gen.infer_procres = infer_procres
 
 
 def proc_low(self, pr):
@@ -910,7 +1026,7 @@ def proc_low(self, pr):
         hdr = [pr.resaddr] if pr.isfunc else []
         hdr += [a for (a, s) in pr.params]
         low_hdr = min(hdr) if hdr else h
-        cands.append(low_hdr - RESERVE)
+        cands.append(low_hdr - self.res(pr))
     if not cands and pr.frame: return pr.frame[0]
     return min(cands) if cands else None
 
@@ -938,10 +1054,10 @@ def scope_stream(self, owner, cursor):
             if cursor > high: items.append(('fill', cursor - high)); cursor = high
             items.append(('proc', pr))
             low = self.proc_low(pr)
-            cursor = low if low is not None else cursor - RESERVE
+            cursor = low if low is not None else cursor - self.res(pr)
         else:
             while vi < len(vs) and vs[vi].addr + vs[vi].size == cursor: put_var()
-            items.append(('proc', pr)); cursor -= RESERVE
+            items.append(('proc', pr)); cursor -= self.res(pr)
     while vi < len(vs): put_var()
     return items, cursor
 
@@ -950,15 +1066,15 @@ Gen.scope_stream = scope_stream
 
 
 def build_decls(self):
-    self.top = self.dc.datahi - 0x88
+    self.top = self.dc.datahi - self.dc.topoff
     self.decl = {}
     items, cur = self.scope_stream(None, self.top)
     self.decl[None] = items
     for pr in self.dc.proclist:
         hi = self.proc_high(pr)
-        # Innen: Cursor nach Header = (niedrigste Parameter) - RESERVE
+        # Innen: Cursor nach Header = (niedrigste Parameter) - self.reserve
         hdr = ([pr.resaddr] if pr.isfunc else []) + [a for (a, s) in pr.params]
-        base = (min(hdr) if hdr else (hi if hi is not None else 0)) - RESERVE
+        base = (min(hdr) if hdr else (hi if hi is not None else 0)) - self.res(pr)
         if hi is None: base = 0
         self.decl[pr] = self.scope_stream(pr, base)[0]
 
@@ -1040,6 +1156,14 @@ def idxexpr(self, ix):
 Gen.idxexpr = idxexpr
 
 
+def is_elemidx(self, t):
+    sz, ix = split_stride(t)
+    return sz in (16, 32, 64, 128) and ix[0] in ('pred', 'v', 'add', 'b')
+
+
+Gen.is_elemidx = is_elemidx
+
+
 def lval(self, addr, size, want=None):
     """Adressausdruck -> Pascal-Lvalue."""
     if addr[0] == 'bin' and addr[1] == '-' and addr[3][0] == 'k':                    # Zeiger - k  ->  mem[ptr - k]
@@ -1050,7 +1174,11 @@ def lval(self, addr, size, want=None):
     if b[0] == 'adr' and b[1] in self.embedded and not terms and not off: return self.vname(b[1])
     if b[0] == 'k' and not terms:                      # absolute Speicheradresse: mem[...] / memw[...]
         a = (b[1] + off) & 0xFFFF
-        return ('memw[$%X]' if size == 2 else 'mem[$%X]') % a
+        if size == 2:                                                                 # memw gibt es in TP 3 nicht: absolute Integer-Variable
+            key = (a, 'i')
+            if key not in self.absscal: self.absscal[key] = self.nm('abs')
+            return self.absscal[key]
+        return 'mem[$%X]' % a
     if b[0] == 'adr' and self.dc.isspan(b[1]) and b[1] not in self.vars and terms:           # indiziertes Literal im Code: typisierte Konstante
         span = [(lo, hi) for lo, hi in self.dc.skipspans if lo <= b[1] < hi][0]
         key = (span[0], span[1])
@@ -1062,8 +1190,35 @@ def lval(self, addr, size, want=None):
         key = (b[1], 'arr')                                                              # absolute-Array: a[i] statt mem[adr + pred(i)]
         if key not in self.absscal: self.absscal[key] = self.nm('abs')
         return '%s[%s]' % (self.absscal[key], self.pe(terms[0][1], 'i'))
+    if b[0] == 'k' and terms and size in (0, 1) and self.dc.ver.major < 4 and not self.ismem(b[1]) and self.is_elemidx(terms[0]):          # absolutes Array von Elementen: arr[i].feld[k]
+        sz0, ix0 = split_stride(terms[0])
+        lo0, ix1 = peel_adjust(ix0)
+        key = (b[1], sz0)
+        if key not in self.absarrs: self.absarrs[key] = self.nm('absarr')
+        el = '%s[%s]' % (self.absarrs[key], self.pe(ix1, 'i'))
+        rr = [r_ for r_ in getattr(self, 'mergedrec', {}).values() if r_.size == sz0]
+        if len(terms) == 1 and off == 0 and size == 1 and not rr:                            # einzelnes Byte am Elementanfang: arr[i][1]
+            return '%s[1]' % el
+        if rr:
+            fo = max([o_ for o_ in sorted(rr[0].fields) if o_ <= off] or [0])
+            fld = self.fieldname(rr[0], fo)
+            sub_ = off - fo
+            if len(terms) >= 2:
+                lo2, ix2 = peel_adjust(split_stride(terms[1])[1])
+                return '%s.%s[%s]' % (el, fld, self.pe(ix2, 'i') if not sub_ else '%s + %d' % (self.pe(ix2, 'i'), sub_))
+            fsz_ = rr[0].fields.get(fo, 1)
+            if (fsz_ > 1 or fo in getattr(rr[0], 'varidx', ())) and size == 1: return '%s.%s[%d]' % (el, fld, sub_ + 1)                 # ein Byte in einem Feld
+            return '%s.%s' % (el, fld) if not sub_ else '%s.%s[%d]' % (el, fld, sub_ + 1)
     if b[0] in ('k', 'adr') and terms and (b[0] == 'k' or not self.ismem(b[1])):
         base = '$%X' % ((b[1] + off) & 0xFFFF)
+        if size == 2 and len(terms) == 1:                                            # memw[basis + 2*i] = absolutes Integer-Array an basis
+            sz_, ix_ = split_stride(terms[0])
+            if sz_ == 2:
+                lo_, ix2_ = peel_adjust(ix_)
+                key = ((b[1] + off) & 0xFFFF, 'iarr')
+                self.iarrlo[key[0]] = min(self.iarrlo.get(key[0], lo_), lo_)
+                if key not in self.absscal: self.absscal[key] = self.nm('abs')
+                return '%s[%s]' % (self.absscal[key], self.pe(ix2_, 'i'))
         idx = ' + '.join(self.pe(x, 'i') for x in terms)
         return ('memw[%s + %s]' if size == 2 else 'mem[%s + %s]') % (base, idx)
     if b[0] == 'adr':
@@ -1072,8 +1227,21 @@ def lval(self, addr, size, want=None):
         if b[1] in self.hidden and b[1] in self.embedded:                                    # Feld eines Record-Parameters/-Arguments
             ov, off0 = self.embedded[b[1]]
             idx = [self.pe(peel_adjust(split_stride(t)[1])[1], 'i') for t in terms]
-            return '%s.%s%s' % (ov.name, self.fieldname(ov.rec, off0), ''.join('[%s]' % i for i in idx))
+            fn0 = self.ovname(ov.rec, off0) if (idx and off0 in getattr(ov.rec, 'overlay', {})) else self.fieldname(ov.rec, off0)
+            return '%s.%s%s' % (ov.name, fn0, ''.join('[%s]' % i for i in idx))
         if not terms and not off: return self.vname(b[1])
+        if v.kind == 'recvar' and v.rec is not None and (terms or off):                           # Zugriff in einen Record: Feld waehlen, Index innerhalb des Feldes
+            offs_ = sorted(v.rec.fields)
+            tot_ = off
+            fo = max([o_ for o_ in offs_ if o_ <= tot_] or [0])
+            sub_ = tot_ - fo
+            fld = '%s.%s' % (v.name, self.fieldname(v.rec, fo))
+            if terms and not sub_ and fo in getattr(v.rec, 'overlay', {}): fld = '%s.%s' % (v.name, self.ovname(v.rec, fo))
+            if terms:
+                ixs = [self.idxexpr(peel_adjust(split_stride(t)[1])[1]) for t in terms]
+                if sub_: ixs = ['%s + %d' % (ixs[0], sub_)] + ixs[1:]
+                return '%s[%s]' % (fld, ','.join(ixs))
+            return fld if not sub_ else '%s[%d]' % (fld, sub_ + 1)
         idx = []
         for t in terms:
             s, x = split_stride(t)
@@ -1160,6 +1328,7 @@ def pe(self, e, want='i', prec=0):
     """Ausdruck drucken.  want: 'i' Integer, 'c' Char, 'b' Boolean, 's' String."""
     k = e[0]
     if k == 'k':
+        if want != 'p' and e[1] in self.dc.procs and e[1] > 0x100 and not self.ismem(e[1]) and getattr(self.dc.procs[e[1]], 'name', None) and self.dc.ver.major >= 3: return 'addr(%s)' % self.dc.procs[e[1]].name
         v = e[1]
         if want == 'p' and v == 0: return 'nil'
         if want == 'c': return pchar(v)
@@ -1170,6 +1339,7 @@ def pe(self, e, want='i', prec=0):
         if key not in self.absscal: self.absscal[key] = self.nm('abs')
         return self.absscal[key]
     if k == 'adr': return self.vname(e[1])
+    if k == 'addrof': return 'addr(%s)' % self.vname(e[1])
     if k == 'v' and len(e) == 2 and e[1] in self.vars and self.vars[e[1]].kind == 'recvar' and self.vars[e[1]].rec is not None:
         v = self.vars[e[1]]
         return '%s.%s' % (v.name, self.fieldname(v.rec, 0))                          # erstes Feld des Records
@@ -1203,9 +1373,19 @@ def pe(self, e, want='i', prec=0):
             tl, tr = self.tyof(e[2]), self.tyof(e[3])
             w = 'c' if 'c' in (tl, tr) else ('b' if 'b' in (tl, tr) else ('s' if 's' in (tl, tr) else 'i'))
             if self.isptr(e[2]) or self.isptr(e[3]): w = 'p'
+            if w == 'c':                                                              # mem[...] (Byte) gegen Zeichen: ord() um das Zeichen
+                for i_, o_ in ((2, 3), (3, 2)):
+                    if e[i_][0] == 'ld1' and self.pe(e[i_], 'i', 4).startswith('mem[') and self.tyof(e[o_]) == 'c':
+                        a_ = self.pe(e[i_], 'i', 4); b_ = 'ord(%s)' % self.pe(e[o_], 'c', 4)
+                        s = ('%s %s %s' % (a_, op, b_)) if i_ == 2 else ('%s %s %s' % (b_, op, a_))
+                        return '(%s)' % s if prec > 3 else s
             s = '%s %s %s' % (self.pe(e[2], w, 4), op, self.pe(e[3], w, 4))
             return '(%s)' % s if prec > 3 else s
         sop = PASOP.get(op, op)
+        for i_ in (2, 3):                                                          # Adresse einer strukturierten Variablen im Rechenausdruck: addr(x)
+            x_ = e[i_]
+            if x_[0] == 'adr' and x_[1] in self.vars and self.vars[x_[1]].kind in ('str', 'arr', 'fill', 'blob', 'recvar', 'text', 'file', 'ofile', 'real', 'set') and op not in CMPOPS:
+                e = e[:i_] + (('addrof', x_[1]),) + e[i_ + 1:]
         if op in BYTEBOOL:
             w = 'b'
         else:
@@ -1244,6 +1424,9 @@ def pe(self, e, want='i', prec=0):
     if k == 'sch':
         return self.pe(e[1], 'c')
     if k == 'scat':
+        a_ = e[1]
+        if a_[0] == 'scat' and a_[1][0] == 'sch' and a_[2][0] == 'sch' and a_[1][1][0] == 'k' and a_[2][1][0] == 'k' and e[2][0] == 'sk':      # #a+#b+'text': TP ruft CONCAT je Zeichenpaar vor dem Text (concat(#a,#b) + 'text')
+            return 'concat(%s,%s) + %s' % (self.pe(a_[1], 's'), self.pe(a_[2], 's'), self.pe(e[2], 's'))
         return '%s + %s' % (self.pe(e[1], 's'), self.pe(e[2], 's'))
     if k == 'sfn':
         n, args = e[1], e[2]
@@ -1302,6 +1485,7 @@ def parg(self, a, s, ar):
         return '%s.%s' % (self.vname(ar[1]), self.fieldname(self.bufrec, 0))                 # Datei-Parameter <- Datei im Puffer-Record
     if v is not None and v.isvar:
         if ar[0] == 'v' and len(ar) == 2 and ar[1] in self.vars and self.vars[ar[1]].isvar and getattr(self, 'bufrec', None) is v.rec: return self.vname(ar[1])
+        if ar[0] == 'adr' and a in self.strargs and ar[1] in self.vars and self.vars[ar[1]].kind == 'recvar' and self.vars[ar[1]].rec is not None and 0 in self.vars[ar[1]].rec.fields: return '%s.%s' % (self.vname(ar[1]), self.fieldname(self.vars[ar[1]].rec, 0))      # String-Feld am Anfang eines Records
         if ar[0] == 'adr': return self.vname(ar[1])
         if a in self.vrecs:
             self.nofield = True
@@ -1321,13 +1505,15 @@ def parg(self, a, s, ar):
         v2 = self.vars[ar[1]]
         return '%s.%s' % (v2.name, self.fieldname(v2.rec, 0))                       # Wertparameter: erstes Feld des Records
     if ar[0] == 'sset' and v is not None and v.kind == 'set': return self.setexpr(ar, 'c' if self.setchar.get(a) or self.setchar.get(v.addr) else 'i')
-    if ar[0] == 'adr' and ar[1] in self.vars and v is not None and not v.isvar and s == 2 and self.vars[ar[1]].kind in ('arr', 'fill', 'blob', 'b1', 'str', 'recvar', 'real', 'set', 'text', 'file', 'ofile')             and not (self.vars[ar[1]].kind == 'recvar' and v.kind == 'recvar'):
+    if ar[0] == 'adr' and ar[1] in self.vars and v is not None and not v.isvar and s == 2 and self.vars[ar[1]].kind in ('arr', 'fill', 'blob', 'b1', 'int', 'str', 'recvar', 'real', 'set', 'text', 'file', 'ofile')             and not (self.vars[ar[1]].kind == 'recvar' and v.kind == 'recvar'):
         return 'addr(%s)' % self.vname(ar[1])                                           # Adresse einer strukturierten Variablen an Integer-Wertparameter
     if ar[0] == 'add' and v is not None and not v.isvar and s == 2:                              # Adresse eines Array-Elements (strukturiert) an Integer-Parameter
         bb, tt, oo = analyze_addr(ar)
         av = self.vars.get(bb[1]) if bb[0] == 'adr' else None
         if av is not None and av.kind == 'arr' and av.dims is not None and tt and len(tt) <= len(av.dims):
             return 'addr(%s)' % self.lval(ar, 0)
+    if ar[0] == 'v' and len(ar) == 2 and v is not None and v.kind == 'int' and not v.isvar and not v.ptr and s == 2 and ar[1] in self.vars and (self.vars[ar[1]].ptr or ar[1] in getattr(self, 'bufptr', set())) and not self.vars[ar[1]].isvar:
+        return 'ord(%s)' % self.vname(ar[1])                                            # Zeiger an Integer-Wertparameter
     want = 'i'
     t = self.sub.get(a)
     if s == 1 and t in ('c', 'b'): want = t

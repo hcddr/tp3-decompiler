@@ -106,7 +106,7 @@ class Var:
 class Emitter:
     def __init__(self, dc):
         self.dc = dc
-        self.top = dc.datahi - 0x88
+        self.top = dc.datahi - dc.topoff
         self.vars = {}
         self.names = {}
         self.cnt = {}

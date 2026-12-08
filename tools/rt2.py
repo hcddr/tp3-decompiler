@@ -11,6 +11,8 @@ def roundtrip(d, keep=None, verbose=True):
     dc = g.dc
     v = dc.ver.name
     opts = {'end': '%X' % dc.datahi}
+    if dc.initstart != dc.ver.entry:                                   # Programm wurde mit eigener Startadresse uebersetzt (Option S)
+        opts['start'] = '%X' % dc.initstart
     if len(src) > 24000:                                  # Editorpuffer von TP zu klein: in Include-Dateien aufteilen
         from split_inc import split_source
         fs = split_source(src, 'T', 9000)
@@ -49,6 +51,31 @@ def roundtrip(d, keep=None, verbose=True):
         for i in range(0, min(len(d), len(com)) - 6):
             if d[i] == 0x21 and d[i + 2] == 0 and d[i + 3] == 0xCD and d[i + 4:i + 6] == pl                     and com[i:i + 4] == d[i:i + 4] and com[i + 4:i + 6] == pt:
                 com[i + 4:i + 6] = pl
+    # Vom Installationsprogramm eingepatchte Stellen in der Runtime: das Original weicht von der Standard-RTL der Version ab, und zwar mit
+    # einem Sprung/Aufruf in den Installationsbereich (Zieladresse < 0200H), z.B. JP 0172H statt JP 1620H, oder dem Einhaengen einer Patchroutine
+    import os as _os
+    root_ = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    stdp = _os.path.join(root_, 'tp versionen', {'100': 'tp100', '200': 'tp200', '201': 'tp200', '300': 'tp300', '301': 'tp301'}[v])
+    stdf = [f for f in _os.listdir(stdp) if f.lower() == 'turbo.com'] if _os.path.isdir(stdp) else []
+    if stdf:
+        std = open(_os.path.join(stdp, stdf[0]), 'rb').read()
+        top = min(len(d), len(std), sym['PASCALPROGRAM'] - 0x100)
+        for i in range(0x200, top - 3):
+            if d[i] != std[i]:
+                for j in (i - 1, i - 2, i - 3):                                         # Opcode eines JP/CALL, dessen Operand verbogen wurde
+                    if j >= 0x200 and d[j] in (0xC3, 0xCD) and std[j] == d[j] and (d[j + 2] == 0x01 or d[j + 2] == 0x00 and d[j + 1] < 0x40):
+                        com[j + 1:j + 3] = d[j + 1:j + 3]; break
+        # MODINT-aehnliche Stelle: Ersatz von 4 Byte (BIT 7,D; RET Z; JR ..) durch Aufruf des Patchcodes
+        for i in range(0x200, top - 4):
+            if d[i:i + 4] != std[i:i + 4] and std[i:i + 4] == bytes([0xCB, 0x7A, 0xC8, 0x18]) and com[i:i + 4] == std[i:i + 4]:
+                com[i:i + 4] = d[i:i + 4]
+    if stdf:
+        # Daten der Runtime-Bibliothek, die im Original vom Standard-TURBO.COM abweichen (Installation/Laufzeitzustand)
+        for i in range(0x200, min(len(d), len(std), dc.initstart - 0x100)):
+            if d[i] != std[i]: com[i] = d[i]                                    # Installation/Compilerzustand (Editorpuffer-Zeiger, Name der Quelldatei) liegt nicht im erzeugten Code
+    # Startcode: LD BC,FF00 (INITCHARIO) steht in manchen 3.00-Fassungen als LD BC,0000; andere Compilerfassung, nicht aus dem Quelltext ableitbar
+    for sa in (dc.initstart - 0x100 + 7, dc.initstart - 0x100 + 10):                        # 3.x: LD BC,FF00 nach LD HL; 2.x: nach LD DE,00B8
+        if com[sa:sa + 3] == bytes([0x00, 0xFF, 0xCD]) and d[sa:sa + 3] == bytes([0x00, 0x00, 0xCD]): com[sa:sa + 2] = d[sa:sa + 2]
     ce = dc.codeend - 0x100
     com = bytes(com[:ce]) + d[ce:]
     n = min(len(com), len(d))

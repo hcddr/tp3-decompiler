@@ -40,6 +40,22 @@ Gen.bdosarg = bdosarg
 Gen.absvarsat = {}
 
 
+def uses_tmp_directly(self, tmp, inner):
+    """Greift der Rumpf des inneren with (oder ein Geschwister) auf Felder des aeusseren Temporaeren zu?"""
+    found = []
+    def v(n):
+        if n[0] in ('ld1', 'ind', 'st1', 'st2') or n[0] == 'adjk':
+            pass
+        if len(n) >= 2 and n[0] == 'adjk' and n[1] == ('v', tmp) and n is not inner[2]: found.append(1)
+        if n[0] == 'v' and len(n) == 2 and n[1] == tmp: found.append(1)
+    from pasgen import walk
+    for st in inner[4]: walk(st, v)
+    return bool(found)
+
+
+Gen.uses_tmp_directly = uses_tmp_directly
+
+
 def pstmt(self, s, ind, labels):
     pad = '  ' * ind
     k = s[0]
@@ -80,6 +96,9 @@ def pstmt(self, s, ind, labels):
                 if rhs[0] in ('fn', 'add', 'bin', 'v', 'adjk', 'dbl', 'un') and rhs[0] != 'succ': return [pad + '%s := chr(%s);' % (lv, self.pe(rhs, 'i'))]
             return [pad + '%s := %s;' % (lv, self.pe(rhs, want))]
         if lhs[0] == 'str':
+            if lhs[1][0] == 'adr' and lhs[1][1] in self.vars and self.vars[lhs[1][1]].kind == 'recvar' and self.vars[lhs[1][1]].rec is not None:      # String-Feld am Recordanfang
+                v_ = self.vars[lhs[1][1]]
+                return [pad + '%s.%s := %s;' % (v_.name, self.fieldname(v_.rec, 0), self.pe(rhs, 's'))]
             return [pad + '%s := %s;' % (self.lval(lhs[1], 0), self.pe(rhs, 's'))]
     if k == 'pcall':
         pr = self.dc.procs[s[2]]
@@ -108,13 +127,21 @@ def pstmt(self, s, ind, labels):
         out.append(pad + ');')
         return out
     if k == 'halt': return [pad + 'halt;']
-    if k == 'exit': return [pad + 'exit;']
+    if k == 'exit':
+        if self.dc.ver.major < 3:                                                                # TP 1.x/2.x kennt kein exit: goto auf Marke am Prozedurende
+            self.exitused.add(id(self.curproc))
+            return [pad + 'goto %s;' % self.exitlabel(self.curproc)]
+        return [pad + 'exit;']
     if k == 'goto': return [pad + 'goto %s;' % self.labname(s[2])]
     if k == 'write':
         parts = []
         if s[2] is not None: parts.append(self.filename(s[2]))
         for kind, val, w in s[3]:
-            if kind == 'int': x = self.pe(val)
+            if kind == 'int':
+                x = self.pe(val)
+                if val[0] == 'add' and val[1][0] == 'b' and isinstance(val[1][1], int) and val[2][0] == 'k' and getattr(self.vars.get(val[1][1]), 'role', '') == 'par' and w is not None and w != ('k', 1):        # Byte-Variable + Konstante: TP wertet erst nach PREPOUTPUT aus, wenn ord() davor steht
+                    b_ = self.pe(val[1])
+                    if x.startswith(b_ + ' '): x = 'ord(%s)%s' % (b_, x[len(b_):])
             elif kind == 'real':
                 x = self.rexpr(val)
                 if not (w[1][0] == 'k' and w[1][1] == 0xFFFF):
@@ -180,7 +207,16 @@ def pstmt(self, s, ind, labels):
         out.append(pad + 'end;')
         return out
     if k == 'with':
-        out = [pad + 'with %s do' % self.lval_with(s[2], s[3])] + self.blk(s[4], ind, labels)
+        head = self.lval_with(s[2], s[3])
+        body = s[4]
+        # TP 1.x/2.x erlaubt hoechstens zwei verschachtelte with: with a do with b do  ->  with a.b do, wenn b ein Feld von a ist (Kette moeglich)
+        if self.dc.ver.major < 3:
+            tmp = s[3]
+            while len(body) == 1 and body[0][0] == 'with' and body[0][2][0] == 'adjk' and body[0][2][1] == ('v', tmp) and not self.uses_tmp_directly(tmp, body[0]):
+                inner = body[0]
+                head = '%s.%s' % (head, self.lval_with(inner[2], inner[3]))
+                tmp = inner[3]; body = inner[4]
+        out = [pad + 'with %s do' % head] + self.blk(body, ind, labels)
         out[-1] += ';'; return out
     raise Fail('pstmt %s' % (s[0],))
 
@@ -245,8 +281,11 @@ def ptrtarget(self, x):
 Gen.ptrtarget = ptrtarget
 
 
+FILENAMES2 = {True: {0xBE: 'kbd', 0xC1: 'lst', 0xBB: 'trm', 0xC4: 'aux', 0xC7: 'usr'}, False: FILENAMES}
+
+
 def filename(self, f):
-    if f[0] == 'k' and f[1] in FILENAMES: return FILENAMES[f[1]]
+    if f[0] == 'k' and f[1] in FILENAMES2.get(self.dc.ver.major < 3, FILENAMES): return FILENAMES2.get(self.dc.ver.major < 3, FILENAMES)[f[1]]
     return self.pe(f)
 
 
@@ -256,7 +295,7 @@ Gen.filename = filename
 def lval_with(self, addr, tmp):
     b, terms, off = analyze_addr(addr)
     v = self.vars.get(b[1]) if b[0] in ('adr', 'v') else None
-    if v is not None and v.rec is not None: self.withrec[tmp] = v.rec
+    if v is not None and v.rec is not None and not (b[0] == 'v' and v.isvar and off): self.withrec[tmp] = v.rec
     if b[0] == 'v' and v is not None and v.isvar and not terms and not off:                  # with par do (var-Parameter)
         r = self.vrecs.get(b[1]) or self.varrec(b[1])
         if r is not None:
@@ -266,7 +305,7 @@ def lval_with(self, addr, tmp):
         return self.fieldname(self.withrec[b[1]], off)
     if b[0] == 'v' and v is not None and v.isvar and not terms and off:                                 # with par.feld do: Unterrecord eines var-Record-Parameters
         pr_ = self.vrecs.get(b[1])
-        if pr_ is not None and self.withrec.get(tmp) is pr_:                                        # derselbe Record: with par do
+        if pr_ is not None and off not in getattr(pr_, 'subrecs', {}) and self.withrec.get(tmp) is pr_:                                        # derselbe Record: with par do
             return v.name
         if pr_ is not None and off in getattr(pr_, 'subrecs', {}):
             self.withrec[tmp] = pr_.subrecs[off]
@@ -310,7 +349,12 @@ def tname(self, v):
     if v.kind == 'b1':
         return {'c': 'char', 'b': 'boolean'}.get(self.sub.get(v.addr), 'byte')
     if v.kind == 'str': return 'string[%d]' % v.maxlen
-    if v.kind == 'fill': return 'array[1..%d] of byte' % v.size
+    if v.kind == 'arr' and v.dims is not None and len(v.dims) == 1 and v.ekind in ('b1', None) and v.dims[0][2] == 1 and v.addr in getattr(self, 'absarrdst', set()) and v.size > 2:
+        return self.strtypes.setdefault('array[1..%d] of byte' % v.size, self.nm('type'))              # Ziel einer Blockkopie aus absolutem Array: gleicher benannter Typ
+    if v.kind == 'fill':
+        if any(w.addr == v.addr for ws in getattr(self, 'fioelems', {}).values() for w in ws) and v.size > 2 and ('array[1..%d] of byte' % v.size) in self.strtypes:
+            return self.strtypes['array[1..%d] of byte' % v.size]                  # Element einer typisierten Datei: gleicher benannter Typ
+        return 'array[1..%d] of byte' % v.size
     if v.kind == 'arr':
         if v.ekind == 'rec': et = v.rec.name
         elif v.ekind == 'str': et = 'string[%d]' % v.maxlen
@@ -345,8 +389,8 @@ def pproc(self, pr, ind):
     params = []
     for (a, s) in pr.params:
         v = self.vars[a]
-        if v.kind in ('text', 'file') and a in getattr(self, 'fileparam', {}):
-            ty = 'text' if v.kind == 'text' else self.strtypes.setdefault('file', self.nm('type'))
+        if v.kind in ('text', 'file', 'ofile') and a in getattr(self, 'fileparam', {}):
+            ty = 'text' if v.kind == 'text' else self.strtypes.setdefault(self.tname(v) if v.kind == 'ofile' else 'file', self.nm('type'))
         elif v.isvar and a in getattr(self, 'scalarpar', {}):
             if isinstance(self.scalarpar[a], tuple):
                 ty = self.strtypes.setdefault('array[0..%d] of byte' % (self.scalarpar[a][1] - 1), self.nm('type'))
@@ -386,6 +430,8 @@ def pproc(self, pr, ind):
             rt = self.strtypes.setdefault('string[%d]' % pr.strmax, self.nm('type'))
         head += ': ' + rt
     out = ['{$A-}' if pr.aminus else '{$A+}', pad + head + ';']
+    if self.dc.ver.major >= 2 and self.res(pr) != getattr(self, 'curW', 8):                       # {$W n}: Reserve unter dem Kopf (2*n Byte), gilt bis zur naechsten Angabe
+        self.curW = self.res(pr); out.insert(0, '{$W%d}' % (self.curW // 2))
     labels = self.labels_for(pr)
     lines = self.decl_body(pr, ind)
     out += lines
@@ -418,8 +464,15 @@ def decl_body(self, pr, ind):
     ctx = pr.ctx if pr is not None else self.dc.main_ctx
     labs = sorted(ctx.labels)
     for a in labs: self.labname(a)
-    if labs:
-        out.append(pad + 'label ' + ','.join(self.labmap[a] for a in labs) + ';')
+    exitlab = None
+    if self.dc.ver.major < 3:                                                        # exit gibt es erst ab TP 3: Endmarke vorab bestimmen
+        def uses_exit(n):
+            if n[0] == 'exit': found.append(1)
+        found = []
+        walk(pr.stmts if pr is not None else self.dc.main_stmts, uses_exit)
+        if found: exitlab = self.exitlabel(pr)
+    if labs or exitlab:
+        out.append(pad + 'label ' + ','.join([self.labmap[a] for a in labs] + ([exitlab] if exitlab else [])) + ';')
     items = self.decl.get(pr, [])
     # Vom Rumpf benutzte eingebettete Literale ("typisierte Konstanten"): im Block der ersten benutzenden Prozedur
     if pr is not None:
@@ -436,16 +489,23 @@ def decl_body(self, pr, ind):
     vs = self.declvars([i for i in items if i[0] != 'proc'], pad + '  ')
     pieces = []
     cur = []
+    done_tc = []
     for it in items:
         if it[0] == 'proc':
             if cur:
                 pieces.append(('v', cur)); cur = []
+            if pr is None:
+                for lo_, ls_ in list(getattr(self, 'topconstlines', [])):
+                    if lo_ < it[1].entry and (not pieces or True) and not any(l_ is ls_ for l_ in done_tc):
+                        pieces.append(('c', ls_)); done_tc.append(ls_)
             pieces.append(('p', it[1]))
         else:
             cur.append(it)
     if cur: pieces.append(('v', cur))
     for kind, x in pieces:
-        if kind == 'v':
+        if kind == 'c':
+            out += [pad + l_ for l_ in x]
+        elif kind == 'v':
             out.append(pad + 'var')
             out += self.declvars(x, pad + '  ')
         else:
@@ -456,6 +516,8 @@ def decl_body(self, pr, ind):
     prev = self.curproc; self.curproc = pr
     body = self.ps(stmts, ind + 1, labs)
     self.curproc = prev
+    if exitlab:
+        body = body + [pad + '  ' + exitlab + ':']
     out.append(pad + 'begin')
     out += body
     out.append(pad + ('end;' if pr is not None else 'end.'))
@@ -463,6 +525,16 @@ def decl_body(self, pr, ind):
 
 
 Gen.decl_body = decl_body
+
+
+def exitlabel(self, pr):
+    if not hasattr(self, 'exitlabs'): self.exitlabs = {}
+    if id(pr) not in self.exitlabs: self.exitlabs[id(pr)] = self.nm('lab')
+    return self.exitlabs[id(pr)]
+
+
+Gen.exitlabel = exitlabel
+Gen.exitused = set()
 
 
 # ============================================================ typisierte Konstanten
@@ -502,7 +574,10 @@ def const_lines(self):
     dc = self.dc
     regions = ([(dc.constlo, dc.consthi)] if dc.constlo else []) + list(dc.topconst)
     out = []
+    self.topconstlines = []
     for lo, hi in regions:
+        if (lo, hi) in dc.topconst and dc.ver.major >= 3: out_main = out; out = []
+        else: out_main = None
         cv = sorted((v for v in self.vars.values() if v.iscon and lo <= v.addr < hi), key=lambda v: v.addr)
         pos = lo
         for v in cv:
@@ -515,6 +590,8 @@ def const_lines(self):
         if pos < hi:
             n = hi - pos
             out.append('  %s: array[1..%d] of byte = %s;' % (self.nm('con'), n, self.cval(Var(0), pos, n, 'raw')))
+        if out_main is not None:
+            self.topconstlines.append((lo, ['const'] + out)); out = out_main
     return ['const'] + out if out else []
 
 
@@ -524,7 +601,7 @@ Gen.const_lines = const_lines
 # ============================================================ Layout-Simulation (ersetzt Fruehfassung)
 def layout_scope(self, owner, cursor):
     """Variablen und Prozeduren eines Bereichs in absteigender Adressreihenfolge (so legt TP 3 sie an)."""
-    vs = sorted(self.byown.get(owner, []), key=lambda v: -v.addr)
+    vs = sorted([v for v in self.byown.get(owner, []) if v.addr not in self.hidden], key=lambda v: -v.addr)
     items = []
     vi = 0
 
@@ -538,8 +615,11 @@ def layout_scope(self, owner, cursor):
         hdr = ([(pr.resaddr, pr.ressize)] if pr.isfunc else []) + list(pr.params)
         own = self.byown.get(pr, [])
         if hdr: high = max(a + s for a, s in hdr)
-        elif own: high = max(v.addr + v.size for v in own) + RESERVE
+        elif own: high = max(v.addr + v.size for v in own) + self.res(pr)
         else: high = None
+        if not hdr and own and high is not None and self.children[pr]:
+            ch_ = [max(a + s for a, s in (([(c.resaddr, c.ressize)] if c.isfunc else []) + list(c.params))) for c in self.children[pr] if c.isfunc or c.params]
+            if ch_ and max(ch_) > high and not any(high <= w.addr < max(ch_) for w in vs[vi:]): high = max(ch_)
         if high is not None:
             while vi < len(vs) and vs[vi].addr >= high: put_var()        # Variablen oberhalb dieser Prozedur
             if cursor > high: items.append(('fill', cursor - high))
@@ -547,12 +627,13 @@ def layout_scope(self, owner, cursor):
         else:
             # Prozedur ohne Daten: 8 Byte Reserve hinter dem Cursor. Variablen, die daran anschliessen oder in die Reserve
             # hineinragen wuerden, liegen davor.
-            while vi < len(vs) and (vs[vi].addr + vs[vi].size == cursor or vs[vi].addr + vs[vi].size > cursor - RESERVE): put_var()
+            while vi < len(vs) and (vs[vi].addr + vs[vi].size == cursor or vs[vi].addr + vs[vi].size > cursor - self.res(pr)): put_var()
         if hdr: cursor = min(a for a, s in hdr)
-        cursor -= RESERVE
+        cursor -= (4 if (not hdr and not own and self.dc.ver.major < 3 and self.res(pr) == 8) else self.res(pr))
         self.decl[pr], cursor = self.layout_scope(pr, cursor)
         items.append(('proc', pr))
     while vi < len(vs): put_var()
+    if owner is None and self.dc.ver.major < 3 and cursor > self.dc.datalo: items.append(('fill', cursor - self.dc.datalo)); cursor = self.dc.datalo
     return items, cursor
 
 
@@ -560,7 +641,7 @@ Gen.layout_scope = layout_scope
 
 
 def build_decls2(self):
-    self.top = self.dc.datahi - 0x88
+    self.top = self.dc.datahi - self.dc.topoff
     self.decl = {}
     self.decl[None], _ = self.layout_scope(None, self.top)
 
@@ -692,19 +773,30 @@ def rexpr(self, e, prec=0):
         return self.realconst(e[1], e[2], e[3])
     if k == 'rfn':
         n, a = e[1], e[2]
-        if n == 'int2real': return self.pe(a[0])
+        if n == 'int2real':
+            t_ = self.pe(a[0])
+            return '(%s)' % t_ if a[0][0] == 'bin' and prec > 0 else t_                  # Ganzzahl-Ausdruck als Operand eines Real-Ausdrucks klammern
         if n == 'neg': return '-' + self.rexpr(a[0], 9)
         if n == 'random': return 'random'
         return '%s(%s)' % (n, self.rexpr(a[0]))
     if k == 'rbin':
-        # Operanden: e[2] = links (HL-Register), e[3] = rechts (alt) -- der Compiler laedt links zuerst
+        # e[2] = zuerst geladener (gesicherter) Operand = LINKER Operand im Quelltext, e[3] = zuletzt geladener = rechter Operand
         p = 5 if e[1] in '*/' else 4
-        s = '%s %s %s' % (self.rexpr(e[3], p), e[1], self.rexpr(e[2], p + 1))
+        s = '%s %s %s' % (self.rexpr(e[2], p), e[1], self.rexpr(e[3], p + 1))
         return '(%s)' % s if prec > p else s
     raise Fail('rexpr %s' % (e,))
 
 
 Gen.rexpr = rexpr
+
+
+def rleftassoc(self, e):
+    """Kette a + b + c: der Compiler sichert den rechten Operand (kurzer Ausdruck mit Konstante) und rechnet das linke Zwischenergebnis im Register:
+    im Baum ist e[2] (Register) ein rbin gleicher Art, e[3] (gesichert) ein Produkt Konstante*Wert oder ein einfacher Operand."""
+    return e[2][1] == e[1] or (e[2][1] in '+*' and e[1] == '+')
+
+
+Gen.rleftassoc = rleftassoc
 
 
 def real_decode(hl, de, bc):
@@ -846,6 +938,33 @@ def pstmt4(self, s, ind, labels):
                 return [pad + '%s := %s;' % (self.absvars[key], pstr(lit))]
             dst = self.lval(s[3], 0)
             return [pad + '%s := %s;' % (dst, pstr(lit))]                # Literal an Char-Array: gleiche Blockkopie
+        d_b, d_t, d_o = analyze_addr(s[3])
+        if s[2][0] == 'adr' and s[2][1] in self.vars and d_b[0] == 'k' and not self.ismem(d_b[1]) and s[4] > 2:        # Variable -> absolutes Array-Element (arr[i] := v)
+            # Index: Terme pred(i) + 2*pred(i) = 3*pred(i):  Elementnummer aus dem ersten pred-Term
+            idx_e = None
+            for t0 in d_t:
+                if t0[0] == 'pred': idx_e = t0; break
+                sz0, ix0 = split_stride(t0)
+                if ix0[0] == 'pred': idx_e = ix0; break
+            if idx_e is not None:
+                key = (d_b[1] + d_o, s[4])
+                if key not in self.absarrs: self.absarrs[key] = self.nm('absarr')
+                self.absarrdst.add(s[2][1])
+                return [pad + '%s[%s] := %s;' % (self.absarrs[key], self.pe(idx_e[1], 'i'), self.vname(s[2][1]))]
+        src = s[2]
+        b_, t_, o_ = analyze_addr(src)
+        if b_[0] == 'k' and len(t_) == 1 and not o_ and s[3][0] == 'adr':                    # Quelle = absolute Basis + Index*Groesse: absolutes Array von Elementen
+            sz, ix = split_stride(t_[0])
+            if sz == s[4] and s[3][1] in self.vars:
+                lo, ix2 = peel_adjust(ix)
+                key = (b_[1], sz)
+                if key not in self.absarrs: self.absarrs[key] = self.nm('absarr')
+                self.absarrdst.add(s[3][1])
+                ixs = self.pe(ix, 'i') if False else self.pe(ix2, 'i')
+                return [pad + '%s := %s[%s];' % (self.vname(s[3][1]), self.absarrs[key], ixs)]
+        if s[2][0] == 'adr' and s[2][1] in self.vars and self.vars[s[2][1]].kind == 'str' and s[3][0] == 'add':        # String an Array-Element: Stringfeld des Elements
+            dst = self.lval(s[3], 0)
+            return [pad + '%s := %s;' % (dst, self.vname(s[2][1]))]
         self.nofield = True
         try: return [pad + '%s := %s;' % (self.lval(s[3], 0), self.lval(s[2], 0))]
         finally: self.nofield = False
@@ -853,6 +972,8 @@ def pstmt4(self, s, ind, labels):
 
 
 Gen.pstmt = pstmt4
+Gen.absarrs = {}
+Gen.absarrdst = set()
 
 
 Gen.fioelems = {}
@@ -867,11 +988,13 @@ def ofiletype(self, v):
             if n > 2:
                 for w in self.fioelems.get(v.addr, []):
                     if w.rec is not None and w.size == n: return w.rec.name
+                for w in self.fioelems.get(v.addr, []):
+                    if w.kind == 'str' and w.size == n and w.maxlen == n - 1: return 'string[%d]' % w.maxlen
                 for w in self.fioelems.get(v.addr, []):                                  # Variable um Fuellbytes laenger als das Dateielement
                     if w.rec is not None and w.size in (n, n + 1) and w.kind == 'recvar': return w.rec.name
                 for w in self.vars.values():
                     if w.kind in ('recvar',) and w.rec is not None and w.size == n: return w.rec.name
-                return 'array[1..%d] of byte' % n
+                return self.strtypes.setdefault('array[1..%d] of byte' % n, self.nm('type'))      # benannter Typ: Dateielement und gelesene Variable muessen denselben Typ haben
             return {1: 'byte', 2: 'integer'}.get(n, 'integer')
     return 'integer'
 
@@ -914,17 +1037,46 @@ def rec_lines(self, r):
         elif off in getattr(r, 'arrfields', {}):
             av = r.arrfields[off]; out.append('    %s: %s;' % (fn, self.tname(av))); sz = av.size
         elif off in getattr(r, 'ptrfields', {}): out.append('    %s: %s;' % (fn, r.ptrfields[off].ptrname))
+        elif getattr(r, 'absarrlayout', False) and off in getattr(r, 'arrfieldoffs', ()) and (sz >= 2 or off in getattr(r, 'varidx', set())):
+            ect2 = 'char' if (any(self.sub.get(k_) == 'c' for k_ in self.sub if isinstance(k_, tuple) and k_[0] == 'ae' and k_[2] == off)
+                              or any(self.sub.get(('e', a_, 0)) == 'c' for a_ in getattr(r, 'srcaddrs', {}).get(off, ()))
+                              or any(self.sub.get(('e', a_, 0)) == 'c' for o_, aa_ in getattr(r, 'srcaddrs', {}).items() if o_ <= off < o_ + max(1, r.fields.get(o_, 1)) for a_ in aa_)) else 'byte'
+            out.append('    %s: array[1..%d] of %s;' % (fn, sz, ect2))
         elif sz == 2: out.append('    %s: integer;' % fn)
+        elif sz == 1 and (off in getattr(r, 'charfields', ()) or getattr(r, 'overlay', {}).get(off, [''])[0] == 'chr'):
+            out.append('    %s: char;' % fn)
         elif sz == 1:
             t = self.recfieldtype(r, off)
             out.append('    %s: %s;' % (fn, {'c': 'char', 'b': 'boolean'}.get(t, 'byte')))
         else:
-            n = max(1, (nxt - off) if nxt else 1)
-            out.append('    %s: array[1..%d] of byte;' % (fn, n)); sz = n
+            n = max(1, (nxt - off) if nxt else max(1, sz))
+            if off in getattr(r, "chararrsz", {}): n = min(n, r.chararrsz[off])
+            srcs_ = [a_ for o_, aa_ in getattr(r, 'srcaddrs', {}).items() if o_ <= off for a_ in aa_]
+            ect = 'char' if any(self.sub.get(('e', a_, 0)) == 'c' for a_ in getattr(r, 'srcaddrs', {}).get(off, ())) or off in getattr(r, 'charfields', ())                 or (off - 1 in getattr(r, 'charfields', ()) and off not in getattr(r, 'srcaddrs', {})) else 'byte'
+            out.append('    %s: array[1..%d] of %s;' % (fn, n, ect)); sz = n
         pos = off + sz
     if r.size and r.size > pos: out.append('    %s: array[1..%d] of byte;' % (self.nm('pad'), r.size - pos))
+    ovl = getattr(r, 'overlay', None)
+    if ovl:
+        chars = [('char' if (o_ in r.charfields or 'c' in [self.sub.get(('e', a_, 0)) for a_ in r.srcaddrs.get(o_, ())]) else 'byte') for o_ in sorted(ovl)]
+        body = out[1:]
+        out = [out[0], '  case integer of', '  0: (']
+        body[-1] = body[-1][:-1] + ');'
+        out += body
+        for (o_, d_), ct in zip(sorted(ovl.items()), chars):
+            nm_ = self.ovname(r, o_)
+            pre = ('%s: array[1..%d] of byte; ' % (self.nm('pad'), o_)) if o_ else ''
+            out.append('  %d: (%s%s: array[1..%d] of %s);' % (1 + sorted(ovl).index(o_), pre, nm_, d_[1], 'integer' if d_[0] == 'int' else ct))
     out.append('  end;')
     return out
+
+
+def ovname(self, r, o):
+    if o not in r.ovnames: r.ovnames[o] = self.nm('ovl')
+    return r.ovnames[o]
+
+
+Gen.ovname = ovname
 
 
 Gen.rec_lines = rec_lines

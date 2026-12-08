@@ -66,11 +66,20 @@ def split_source(text, name='PROG', maxbytes=12000):
     files = {}
     base = re.sub(r'[^A-Za-z0-9]', '', name)[:5].upper() or 'PROG'
     cur = []; size = 0; n = 0; incs = []
+    wcur = [None]
+    for ln_ in head:
+        mw = re.match(r'[{][$]W(\d+)[}]', ln_)
+        if mw: wcur[0] = mw.group(1)
     def flush():
         nonlocal cur, size, n
         if not cur: return
         n += 1; fn = '%s%d.INC' % (base, n)
-        files[fn] = '\n'.join(cur) + '\n'; incs.append(fn); cur = []; size = 0
+        pre = ['{$W%s}' % wcur[0]] if wcur[0] is not None and not (cur and re.match(r'[{][$]W\d+[}]', cur[0])) else []   # {$W} gilt nicht ueber Dateigrenzen
+        files[fn] = '\n'.join(pre + cur) + '\n'; incs.append(fn)
+        for ln_ in cur:
+            mw = re.match(r'[{][$]W(\d+)[}]', ln_)
+            if mw: wcur[0] = mw.group(1)
+        cur = []; size = 0
     started = {'v': None}
     def head_blocks():
         cur2 = []; sz2 = 0; last = None; res = []

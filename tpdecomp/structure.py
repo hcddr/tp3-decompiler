@@ -45,6 +45,7 @@ def build(items, ctx):
                 ex.add(it[1]); changed = True
     ctx.armends = set()
     caseaddr = {it[1] for it in items if it[0] == 'case'}
+    caseaddr |= {ctx.resolve(it[6]) for it in items if it[0] == 'case' and it[5]}      # Ziel des JP NZ: naechster Test oder else-Teil
     for it in items:
         if it[0] == 'jp' and it[1] in ex and it[1] != ctx.exit_addr and it[2] in caseaddr:
             if ctx.resolve(it[3]) == ctx.exit_addr: ctx.armends.add(it[1])

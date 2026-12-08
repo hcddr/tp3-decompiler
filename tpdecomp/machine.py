@@ -18,6 +18,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from z80dis import fmt
 
 FIBS = {0xB8: 'trm', 0xBA: 'kbd', 0xBC: 'lst', 0xBE: 'aux', 0xC0: 'usr', 0xC2: 'con'}
+FIBS2 = {0xBB: 'trm', 0xBE: 'kbd', 0xC1: 'lst', 0xC4: 'aux', 0xC7: 'usr'}          # TP 1.x/2.x (durch Probekompilierung)
+
+
+def fibs_for(major):
+    return FIBS2 if major < 3 else FIBS
 
 
 class Fail(Exception):
@@ -192,7 +197,7 @@ class Machine:
             if self.b(q) in (0x23, 0x2B) and self.at(q + 1, 0xD1, 0x1B, 0xC3):
                 return ('forend', self.w(q + 4), self.b(q) == 0x2B), q + 6
         # CASE-Bereichstest lo..hi:  [ADD HL,DE; ADD HL,BC;] LD DE,lo; LD BC,n; OR A; SBC HL,DE; OR A; SBC HL,BC; JP NC,next
-        rs = 2 if self.at(pc, 0x19, 0x09) else 0
+        rs = 2 if self.at(pc, 0x19, 0x09) else (1 if self.at(pc, 0x19, 0x11) and self.at(pc + 4, 0x01) else 0)
         q = pc + rs
         if self.at(q, 0x11) and self.at(q + 3, 0x01) and self.at(q + 6, 0xB7, 0xED, 0x52, 0xB7, 0xED, 0x42) and self.b(q + 12) in (0xD2, 0xDA):
             lo = self.w(q + 1); n = self.w(q + 4)
@@ -244,6 +249,8 @@ class Machine:
             return pc + 6
         if self.at(pc, 0xD9, 0xE1, 0xD1, 0xC1):
             st.ralt = st.real; x = st.pop(); st.real = x[1]; return pc + 4
+        if self.at(pc, 0xE1, 0xD1, 0xC1) and st.stack and st.stack[-1][0] == 'rsave' and self.rtl(pc + 3) is not None:       # Real-Konstante rechts: erst Konstante geladen, dann links vom Stack zurueck (ohne EXX davor)
+            st.ralt = st.real; x = st.pop(); st.real = x[1]; return pc + 3
         if b0 == 0xD9: st.ralt = st.real; return pc + 1
         if self.at(pc, 0x78, 0xEE, 0x80, 0x47): st.real = ('rfn', 'neg', [st.real]); return pc + 4
         if self.at(pc, 0xCB, 0xB8): st.real = ('rfn', 'abs', [st.real]); return pc + 2
@@ -336,7 +343,7 @@ class Machine:
         if nm in UNHL: st.hl = ('fn', UNHL[nm], [st.hl]); return None, npc
         if nm in NOARG: st.hl = ('fn', NOARG[nm], []); return None, npc
         if nm == 'LOADSTRING': st.push(('sv', st.hl)); return None, npc
-        if nm == 'LOADCHARARR': st.push(('sv', st.hl)); return None, npc          # Char-Array (B Bytes) als String
+        if nm == 'LOADCHARARR': st.push(('sv', st.hl, st.b)); return None, npc          # Char-Array (B Bytes) als String
         if nm == 'LOADCSTRING':
             n = self.b(npc)
             st.push(('sk', bytes(self.m[npc + 1:npc + 1 + n]))); return None, npc + 1 + n
@@ -360,14 +367,16 @@ class Machine:
         if nm == 'PREPOUTPUT':
             self.carry = st; return ('wbegin', 'con', None), npc
         if nm == 'PREPOUTTEXT':
+            if self.at(npc, 0x21) and self.rtl(npc + 3) == 'WRITEFO': return ('fobegin', st.hl), npc          # TP 2.x: typisierte Datei schreiben (PREPOUTTEXT; LD HL,var; CALL WRITEFO)
             return ('wbegin', 'file', st.hl), npc
         if nm == 'PREPINPUT':
             self.carry = st; return ('rbegin', 'con', False, None), npc
         if nm == 'PREPINPLINE':
-            if st.hl[0] == 'k' and st.hl[1] in FIBS:                      # read(kbd,..): aeltere Compilerfassung ruft PrepInpLine
+            if st.hl[0] == 'k' and st.hl[1] in fibs_for(self.ver.major):                      # read(kbd,..): aeltere Compilerfassung ruft PrepInpLine
                 return ('rbegin', 'file', False, st.hl), npc
             self.carry = st; return ('rbegin', 'con', True, None), npc
         if nm == 'PREPINPTEXT':
+            if self.at(npc, 0x21) and self.rtl(npc + 3) == 'READFO': return ('fobegin', st.hl), npc            # TP 2.x: typisierte Datei lesen
             return ('rbegin', 'file', False, st.hl), npc
         if nm == 'WRITEINT':
             w = st.hl; v = st.pop(); return ('warg', 'int', v, w), npc

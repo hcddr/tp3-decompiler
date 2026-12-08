@@ -4,7 +4,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here); sys.path.insert(0, os.path.join(os.path.dirname(here), 'tpdecomp'))
 from main import decompile
 root = os.path.dirname(here)
-files = sys.argv[1:] or ['SOLITAIR.COM'] + sorted(glob.glob(os.path.join(root, 'tp samples', '*.[cC][oO][mM]')))
+files = sys.argv[1:] or sorted(glob.glob(os.path.join(root, 'tp samples', '*.[cC][oO][mM]')))
 os.makedirs(os.path.join(root, 'out'), exist_ok=True)
 for f in files:
     d = open(f, 'rb').read(); name = os.path.basename(f)

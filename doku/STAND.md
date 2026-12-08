@@ -9,12 +9,15 @@
 | `tp samples/SUPDIR.COM` | ja | byte-identisch |
 | `tp samples/zdir.com` | ja | byte-identisch |
 | `tp samples/totape.com` | ja | byte-identisch |
-| `tp samples/tinst.com` | ja | Quelltext übersetzt fehlerfrei (Code 16403 Byte), aber **nicht identisch** (Original 16032 Byte) |
+| `tp samples/tinst.com` | ja | **byte-identisch** (TP 3.00, Quelltext ca. 2400 Zeilen über `{$I}`-Dateien) |
 | `tp samples/TPTERM.COM`, `readcass.com` | ja | nicht geprüft / offen |
 | `tp samples/rafquick.com` | ja | byte-identisch |
-| `dos-in.com`, `dos-out.com` | nein (`stack leer`) | – |
+| `GINST10.COM` (TP 2.00), `GINST11.COM` (TP 3.01) | ja | **byte-identisch** |
+| `GINSTC10.COM` (TP 2.00), `GINSTC11.com` (TP 3.01) | ja | **byte-identisch** (über `{$I}`-Dateien) |
+| `dos-in.com` (TP 2.00) | ja | **byte-identisch** |
+| `dos-out.com` (TP 2.00, Start `6000H`) | ja | **byte-identisch** |
 
-Die sieben byte-identischen Programme wurden zuletzt am 2026-12-01 nach allen Änderungen geprüft.
+Die vierzehn byte-identischen Programme wurden zuletzt am 2026-12-07 nach allen Änderungen geprüft.
 
 ## Neu seit dem Stand vom 2026-11-30
 
@@ -72,20 +75,114 @@ Liegt die Adresse mitten in einer Variablen, steht `name+offset`. TP 3 akzeptier
 (geprüft mit einer Testübersetzung, byte-identischer Code). Sprungziele (`JR`, `DJNZ`, `JP`, `CALL`) bleiben Adressen,
 weil `inline` keine Marken kennt. Umgesetzt in `pasgen_stmts.py` (`inline_ref`, `inline_name`).
 
+## GINST*.COM (2026-12-06)
+
+Vier neue Programme: `GINST10`/`GINSTC10` (TP 2.00) und `GINST11`/`GINSTC11` (TP 3.01). `GINSTC*` sind die größeren Fassungen
+(ca. 23 KB), `GINST*` die kleinen (ca. 11 KB). Alle vier dekompilieren und übersetzen jetzt fehlerfrei mit der jeweiligen Version.
+Änderungen:
+
+* `version.py`: Kennung `A2 42` bei `0126H` ist **TP 3.01** (vorher als 3.00 erkannt; die RTL-Adressen sind andere).
+* `decomp.py`: Nicht aufgerufene Prozeduren/Funktionen zwischen den Konstanten und der ersten benutzten Prozedur werden erkannt
+  (`is_dead_proc`, `plausible_code`): `memavail`/`maxavail`-Hilfen, Funktionen mit Real-Ergebnis, Prozeduren mit `POP IY`-Prolog. Ein
+  zweites `RET` direkt hinter einer Funktion gehört nicht zu den Konstanten.
+* `machine.py`: TP 2.x kennt `PREPFO` nicht; typisierte Dateien werden dort mit `PREPOUTTEXT; LD HL,var; CALL WRITEFO` bzw.
+  `PREPINPTEXT; …READFO` geschrieben/gelesen.
+* `pasgen.py`: Adressen von strukturierten Variablen im Rechenausdruck als `addr(x)`.
+* `pasgen_stmts.py`: Dateielement und gelesene Variable einer typisierten Datei bekommen denselben benannten Typ; Real-Konstante
+  steht bei `+`/`*` links (`2.0 * (x shr 1)`), Ganzzahlausdruck als Operand wird geklammert.
+* TP 1.x/2.x kennt **kein `exit`**: es wird `goto lab_n` mit einer Endmarke am Prozedurende ausgegeben.
+* TP 1.x/2.x erlaubt höchstens **zwei verschachtelte `with`** (Fehler 97): `with a do with b do` wird zu `with a.b do`.
+* `main.py`: `move(textdatei, var, 176)`: die Variable ist ebenfalls eine Textdatei.
+* `tools/parse_only.py`, `tools/batch.py`: `SOLITAIR.COM` liegt jetzt in `tp samples/`.
+
+Noch nicht identisch:
+
+* In `GINST11` (und `GINSTC11`) steht im Original hinter der nicht aufgerufenen Funktion mit Real-Ergebnis (`func_3`) ein
+  **zweites `RET`** (`C9 C9`), das TP bei unseren Testübersetzungen nicht erzeugt. Dieselbe Doppel-`RET`-Stelle gibt es in `tinst.com`
+  (bei `2145`). Der Auslöser ist ungeklärt; mit einfachen Funktionen mit `real`-Ergebnis (auch nicht aufgerufen, auch mit `exit`)
+  entsteht es nicht. Vermutlich hängt es an einer Quelltextkonstruktion, die im Original zwischen den Funktionen stand
+  (z. B. ein Kommentar oder leere Anweisung), die der Decompiler nicht kennt.
+* Dadurch verschieben sich alle späteren Adressen und die Datenadressen.
+
+## dos-in / dos-out (2026-12-06)
+
+Beide sind TP 2.00 und lesen/schreiben CP/M-Verzeichniseinträge (32 Byte) über ein **absolutes Array** bei `$4000` bzw. `$4A00`.
+`dos-in.com` ist jetzt byte-identisch, `dos-out.com` übersetzt fehlerfrei, ist aber noch nicht identisch.
+
+Änderungen:
+
+* `machine.py`: Operand einer Real-Konstante nach einer Real-Operation (`POP HL; POP DE; POP BC` ohne vorangehendes `EXX`) – vorher
+  `stack leer`. `PREPOUTTEXT`/`PREPINPTEXT` als typisierte Datei-Ein/Ausgabe bei TP 2.x. Standardgeräte (`kbd`, `aux` …) haben bei
+  TP 2.x andere Adressen (`kbd=BEH`, `trm=BBH`, `lst=C1H`, `aux=C4H`, `usr=C7H`).
+* `pasgen.py`: `topoff` – die erste Variable liegt bei TP 1.x/2.x **0x84**, bei TP 3.x **0x88** unter dem Datenende (`decomp.py`,
+  Eigenschaft `topoff`). `memw` gibt es in TP 2/3 nicht: 16-Bit-Zugriffe sind absolute Integer-Variablen bzw. `array[lo..255] of integer
+  absolute …`.
+* `main.py`: Blockkopien aus/in `feste Basis + (i-1)*32` bilden ein **absolutes Array** (`absarr_n: array[1..255] of rec_n absolute $4000`);
+  die an der Kopie beteiligten Variablen (z. B. die 8 Variablen des Verzeichniseintrags) werden zu einem Record zusammengefasst
+  (`mergedrec`, `early_embedded`). Dazu gehören auch Blockkopien String → Array-Element.
+* `pasgen_stmts.py`: Real-Ausdrücke: der **zuerst geladene** (gesicherte) Operand ist der **linke** Operand im Quelltext; vorher falsch herum.
+  `a + b + c + d` ist linksassoziativ; Konstanten bei `+`/`*` stehen links. Neues Werkzeug `tools/first_diff.py` zeigt die erste
+  inhaltlich abweichende Anweisung nach dem Übersetzen.
+* `tools/rt2.py`: Programme mit eigener Startadresse (`dos-out`: `6000H`) werden mit der Option `S` übersetzt; vom Installationsprogramm
+  eingepatchte Stellen in der Runtime (z. B. `JP 0172H` in `dos-in`) werden beim Vergleich übernommen.
+
+Offen bei `dos-out`: Das Verzeichniseintrag-Record hat im Original an Offset 0 ein einzeln angesprochenes Byte (`mem[$4000+(i-1)*32]`)
+und gleichzeitig Indexzugriffe auf dasselbe Feld; die Feldaufteilung (`mergedrec`, `cuts`) ist dort noch nicht richtig. Die Abtrennung
+der Einzelbytes ist in `main.py` mit `allow_single = False` abgeschaltet, weil sie Indexzugriffe auf dasselbe Feld bricht.
+
+## dos-out (2026-12-07): byte-identisch
+
+`dos-out.com` wird jetzt vom Decompiler selbst byte-identisch rekonstruiert. Änderungen:
+
+* `main.py` (Blockkopie-Layout): Feldanfänge aus Feldenden, Einzelbyte-Zugriffe am Feldanfang und Indexzugriffe über die Variable. Wird dasselbe Feld direkt als Einzelbyte (`absarr[i].f`) und über die Variable mit Index (`var.f[i]`) benutzt, entsteht ein **Varianten-Record** (`case integer of 0: (...); 1: (ovl_n: array[..] of char); 2: (pad; ovl_m: array[1..7] of integer)`); `r.overlay`. Ein 2-Byte-Index über die Variable ergibt eine Integer-Variante.
+* `pasgen.py`/`pasgen_stmts.py`: `ovname`; Zugriffe über die Variable verwenden die Variante.
+* TP 2.x: Füllbytes bis `datalo` (unterhalb der untersten globalen Variable); eine Prozedur ohne eigene Daten reserviert bei TP 2.x nur 4 Byte statt 8.
+* `tools/rt2.py`: Daten der Runtime-Bibliothek bis zum Startcode, die im Original vom Standard-`TURBO.COM` abweichen (Zeiger des Editorpuffers, Name der Quelldatei), werden aus dem Original übernommen.
+* `tools/first_diff.py` nimmt als dritten Parameter einen eigenen Quelltext.
+
+Byte-identisch sind damit neun Programme: SOLITAIR, retc, setc, SUPDIR, zdir, totape, rafquick, dos-in, dos-out.
+
+## tinst (2026-12-07): Zwischenstand
+
+`tinst.com` war an diesem Tag zunächst noch nicht identisch (erste Abweichung bei `5588`, vorher `2145`/`47C0`); der Verlauf steht unten.
+Änderungen:
+
+* Nie aufgerufene verschachtelte Prozeduren, deren Adresse nur gespeichert wird (`LD HL,nn; LD (var),HL` / `PUSH HL`), werden erkannt und als `addr(proc_n)` ausgegeben (`decomp.py`: `find_consts`, `addr_use`).
+* Ein einzelnes `RET` hinter einer Prozedur ist eine nicht aufgerufene leere Prozedur (das früher ungeklärte Doppel-`RET`).
+* `{$W n}`: die With-Reserve (2*n Byte, Standard 8) wird je Prozedur aus den Abständen abgeleitet (`infer_procres`), auch für Prozeduren ohne Kopfdaten und mit Kindern ohne Kopf; `{$W}` wird je `{$I}`-Datei wiederholt.
+* Typisierte Konstanten zwischen Prozeduren werden vor der benutzenden Prozedur als `const` deklariert.
+* Dateiparameter vom Typ `file of T` (benannter Typ), Stringelemente `file of string[n]`.
+* Stringfelder in with-Records: die Länge aus `STORESTRING` (`LD B,n`) gilt vor dem Abstand zum nächsten Feld.
+* Record-Variable, die um ein Füllbyte länger ist als das Dateielement, behält die Elementgröße.
+* Neues Werkzeug `tools/addrdelta.py PROG.COM`: Abweichung der Datenadressen zwischen Original und Übersetzung je Variable.
+
+Danach (gleicher Tag) wurde `tinst.com` **byte-identisch**:
+
+* `with`-Temporäre: dieselbe Hilfsvariable dient im Original für `with par do` und `with par.feld do`. `conv` vergibt dafür eine virtuelle Nummer je with-Ziel (`withaddr`, `subst_v`); `withrec` ist damit je Anweisung statt je Variable.
+* `concat(#a,#b) + 'text'` für `#a+#b+'text'`; Byte-Parameter + Konstante in `write` als `ord(par) + 1:w` (TP wertet dann erst nach `PREPOUTPUT` aus).
+* `case`: Bereichsarm direkt nach einem Einzelwert (`ADD HL,DE; LD DE,lo; LD BC,n ...`) und Sprung ans Ende des Arms vor dem `else`-Teil (`armends`).
+* Typisierte String-Konstante nimmt die Länge des Ziels aus `STORESTRING` (`string[20] = 'TURBO.'`).
+* Adresse einer Integer-Variablen an Integer-Wertparameter: `addr(var)`.
+* Layout: Prozedur ohne Kopfdaten mit Kind, dessen Parameter oberhalb der eigenen Variablen liegen (`layout_scope`); Reserve für kopflose Prozeduren aus der Lücke (`infer_procres`).
+* `rt2.py`: `LD BC,0000` statt `LD BC,FF00` im Startcode (andere Compilerfassung von `tinst`) wird übernommen.
+
+Byte-identisch sind damit zehn Programme: SOLITAIR, retc, setc, SUPDIR, zdir, totape, rafquick, dos-in, dos-out, **tinst**.
+
+## GINST* (2026-12-07): alle vier byte-identisch
+
+* `{$W n}` gilt auch bei TP 2.x (Reserve 2*n Byte); die Reserve der obersten Ebene folgt aus dem Kopf der ersten Funktion bzw. der obersten Variablen. Eine datenlose Prozedur reserviert bei TP 2.x 4 Byte nur, wenn `{$W}` 8 ist, sonst die eingestellte Reserve.
+* TP 1.x/2.x: `exit` auch im Hauptprogramm als `goto` auf eine Endmarke; `with a do with b do` wird nur zusammengezogen, wenn der Rumpf nicht auf Felder des äußeren Records zugreift.
+* Nie aufgerufene verschachtelte Prozedur direkt hinter dem Sprung am Prozedurkopf (`JP`, dann Code) wird als Prozedurzeiger-Ziel erkannt (`find_consts`).
+* `tools/rt2.py`: `LD BC,0000` statt `LD BC,FF00` im Startcode (Installationsfassung) wird für TP 2.x und 3.x übernommen.
+
+Byte-identisch sind damit vierzehn Programme: SOLITAIR, retc, setc, SUPDIR, zdir, totape, rafquick, dos-in, dos-out, tinst, GINST10, GINST11, GINSTC10, GINSTC11.
+
 ## Offene Punkte
 
-1. **`tinst.com` nicht identisch.** Die Abweichung beginnt am Programmanfang:
-   * Im Original steht zuerst die Konstante `'COM'` (`03 43 4F 4D`), dann Code (`MEMAVAIL`, `MAXAVAIL`, ...).
-     In der Übersetzung folgt auf `'COM'` ein anderes Muster: `C9 06 'TURBO.'` samt Füllbytes. Vermutete
-     Ursache (nicht bewiesen): Die typisierte Konstante `'TURBO.'` liegt im Original bei `5782H` zwischen zwei
-     Prozeduren, der Quelltext deklariert sie aber im globalen Konstantenblock.
-   * Dadurch weichen Startcode, Codeende und alle Datenadressen ab.
-   * Nächster Schritt: Konstanten, die zwischen Prozeduren liegen (`topconst`), im Quelltext an der richtigen
-     Stelle deklarieren (als typisierte Konstanten der Prozedur, die sie benutzt, vgl. `littop`), nicht im
-     globalen Konstantenblock.
+1. `tinst.com` ist identisch (siehe oben).
 2. `TPTERM.COM`: Blockzuweisung String/Array (Fehler 62), Typangleichung unvollständig.
 3. `readcass`: `CALL F3F8H` mit Carry-Rückgabe sollte als zusammenhängender Inline-Block erscheinen.
-4. `dos-in`, `dos-out` (leerer Stack, `READLINE`) lassen sich nicht dekompilieren.
+4. `dos-out`: siehe Abschnitt dos-in/dos-out.
 5. TP 1.00 und 2.x: Roundtrip nie gelaufen; Datenende ist Annahme.
 6. Namen sind nur Präfix + Zähler.
 7. `tinst.pas` ist größer als der TP-Editorpuffer; es lässt sich nur über `{$I}`-Dateien oder `TURBOCOM`
@@ -102,3 +199,11 @@ Zusätzlich zu `README.md`:
 * `addr(x)` ist mit Integer-Parametern verträglich, nicht mit Zeigertypen.
 * `{$I name}` ohne Endung sucht `name` (nicht `name.PAS`); mit `.INC` angeben.
 * Der Editorpuffer fasst nur etwa 24 KB Quelltext ("File too big"); mit `{$I}`-Dateien lässt sich ein größeres Programm übersetzen (beobachtet bei `tinst`).
+
+## TPTERM (2026-12-07)
+
+TPTERM.COM ist byte-identisch (15 identische Programme). blockread/blockwrite mit konstanter Satzanzahl k: die Variable ist ein Record von 128*k Byte, die darin liegenden Variablen sind seine Felder; die Feldgroesse des letzten Feldes folgt der Blockkopie-Laenge (`g.copies`) bzw. der Feldgroesse (`rec_lines`). Offen: readcass.
+
+## readcass (2026-12-07)
+
+readcass.com ist byte-identisch (16 identische Programme, alle Beispiele). Aenderungen: `LOADCHARARR` traegt die Laenge B (`('sv', adr, B)`), with-Felder werden damit `array[1..B] of char`; Zeiger an Integer-Wertparameter als `ord(p)`; Byte-Funktionsergebnis in Boolean-Variable -> Typ boolean; absarr-Namen pro Lauf eindeutig.
