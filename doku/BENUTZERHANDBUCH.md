@@ -1,3 +1,4 @@
+<!-- Erstellt mit Claude Sonnet (Anthropic). -->
 # Benutzerhandbuch – Turbo-Pascal-Decompiler
 
 Der Decompiler liest eine mit **Turbo Pascal 1.00 bis 3.01** erzeugte CP/M-80-`.COM`-Datei und erzeugt daraus
@@ -90,11 +91,18 @@ Weitere Befehle:
 
 | Befehl | Zweck |
 |---|---|
+| `python tools/rawdiff.py PROG.COM [N] [NEU.COM]` | Roundtrip **ohne** die Angleichungen von `rt2.py`: listet alle Rohabweichungen (Adresse, Original, neu); optional wird das erzeugte Binary gespeichert |
 | `python tools/parse_only.py [DATEIEN]` | nur dekompilieren, Fehler je Programm anzeigen (schreibt nach `out/`) |
 | `python tools/batch.py [DATEIEN]` | alle Beispiele mit Roundtrip, Kurzbericht |
 | `python tools/tpc_inc.py "VERZEICHNIS"` | Verzeichnis (Hauptdatei + `*.INC`) mit `TURBOCOM.COM` übersetzen, Fehlertext im Klartext |
 | `python tools/tpc_inc.py -s "program t; begin end."` | einzelnen Quelltext übersetzen (`\n` steht für Zeilenwechsel) |
 | `python tools/split_inc.py PROG.PAS [ZIELVERZ] [MAXBYTES]` | Quelltext in `{$I NAME.INC}`-Dateien aufteilen |
+
+### Protokoll von rt2.py
+
+`rt2.py` schreibt Zeilen mit dem Praefix `[rt2]`: erkannte Turbo-Pascal-Version (Kennung, Compiler-Verzeichnis unter `tp versionen/`), Startcode, Datenende, Stack-Obergrenze, `{$W}`, Compileroptionen (`end` = Datenende, `start` nur bei abweichender Startadresse), die an `TURBO.COM` getippte Tastenfolge (`NWT`, `O`/`E` Endadresse, `O`/`C` com-Datei, `C` Compile, `Q`), Quelltextgroesse und Aufteilung in `.INC`-Dateien, die letzten Compilerzeilen sowie je Angleichungsschritt die Zahl und Adressen der aus dem Original uebernommenen Stellen. Zum Schluss stehen Vergleichsbytes und Laengen. Beispiel: `roundtrip_tinst_20261211/rt2.log`.
+
+Zeilenenden: Alle erzeugten Quelltexte (`.pas`, `.INC` aus `split_inc.py` bzw. `rt2.py`) werden mit CRLF geschrieben (CP/M).
 
 ## 5. Große Quelltexte
 
@@ -115,7 +123,7 @@ python tools/tpc_inc.py "tp samples/tinst_inc"
 
 ## 6. Unterstützte Programme und Grenzen
 
-Byte-identischer Roundtrip: `SOLITAIR.COM`, `retc`, `setc`, `SUPDIR`, `zdir`, `totape`, `rafquick`, `dos-in`, `dos-out`, `tinst`, `GINST10`, `GINST11`, `GINSTC10`, `GINSTC11`, `TPTERM`, `readcass`.
+Byte-identischer Roundtrip: `SOLITAIR.COM`, `retc`, `setc`, `SUPDIR`, `zdir`, `totape`, `rafquick`, `dos-in`, `dos-out`, `tinst`, `GINST10`, `GINST11`, `GINSTC10`, `GINSTC11`, `TPTERM`, `readcass`, `QTITRIS`.
 
 Alle Beispiele lassen sich dekompilieren und ergeben einen identischen Roundtrip.
 

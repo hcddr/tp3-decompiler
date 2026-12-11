@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """split_inc.py PROG.PAS [ZIELVERZ] [MAXBYTES] : Pascal-Quelltext in Include-Dateien ({$I NAME.INC}) aufteilen.
 
 Getrennt wird nur auf oberster Ebene (zwischen Prozedur-/Funktions-/Variablendeklarationen, nie mitten in einer Prozedur).
@@ -116,5 +117,5 @@ if __name__ == '__main__':
     fs = split_source(text, os.path.splitext(os.path.basename(src))[0], mx)
     os.makedirs(outdir, exist_ok=True)
     for fn, t in fs.items():
-        open(os.path.join(outdir, fn), 'w', encoding='latin1', newline='\n').write(t)
+        open(os.path.join(outdir, fn), 'w', encoding='latin1', newline='\r\n').write(t)
         print('%-12s %6d Byte  %5d Zeilen' % (fn, len(t), t.count('\n')))

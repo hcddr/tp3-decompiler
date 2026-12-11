@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """tpc_inc.py [VERZEICHNIS | -s QUELLTEXT] : mit TURBOCOM.COM (TP 3.00) im Emulator uebersetzen, Fehlertext im Klartext.
 
   python tools/tpc_inc.py "tp samples/tinst_inc"      # Verzeichnis mit HAUPT.PAS (= Datei mit {$I}) und *.INC

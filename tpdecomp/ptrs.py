@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Zeigeranalyse: getmem-Variablen, verbundene Zeiger, Heap-Records (p^.feld), Zeigerfelder (verkettete Listen)."""
 from pasgen import walk, Rec
 

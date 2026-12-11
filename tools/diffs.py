@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 import sys
 sys.path.insert(0,'tools'); sys.path.insert(0,'tpdecomp')
 from rt2 import roundtrip

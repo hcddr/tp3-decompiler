@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 import re,sys
 def load(lst='tp-rtl.lst'):
     syms={}

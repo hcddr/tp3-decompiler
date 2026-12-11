@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Versionsunabhaengiger Compileraufruf: compile(src, version) -> (com|None, konsole)."""
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -9,16 +10,22 @@ DIRS = {'100': 'tp100', '200': 'tp200', '201': 'tp200', '300': 'tp300', '301': '
 CRLF = bytes([13, 10]); LF = bytes([10]); EOF = bytes([26])
 
 
-def compile_v(src, version='300', opts=None, extra=None):
-    """opts: dict(start=hex|None, end=hex|None). Gibt (com, konsole)."""
-    src = src.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n') + b'\x1a'
+def keys_for(opts=None):
+    """Tastenfolge fuer den interaktiven TURBO.COM: N(ew) W(ork file) T.PAS, [O(ptions) S/E (Start-/Endadresse) Q], O(ptions) C(om file) Q, C(ompile) Q(uit)."""
     keys = b'NWT' + bytes([13])
     if opts and (opts.get('start') or opts.get('end')):
         keys += b'O'
-        if opts.get('start'): keys += b'S' + opts['start'].encode() + b'\r'
-        if opts.get('end'): keys += b'E' + opts['end'].encode() + b'\r'
+        if opts.get('start'): keys += b'S' + opts['start'].encode() + bytes([13])
+        if opts.get('end'): keys += b'E' + opts['end'].encode() + bytes([13])
         keys += b'Q'
     keys += b'OC' + b'Q' + b'C' + b'Q'
+    return keys
+
+
+def compile_v(src, version='300', opts=None, extra=None):
+    """opts: dict(start=hex|None, end=hex|None). Gibt (com, konsole)."""
+    src = src.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n') + b'\x1a'
+    keys = keys_for(opts)
     files = {'T.PAS': src}
     for k, v in (extra or {}).items():
         files[k] = v.replace(CRLF, LF).replace(LF, CRLF) + EOF

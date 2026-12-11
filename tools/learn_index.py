@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Lernt Index-Korrektur (Untergrenze) und Stride-Skalierung des TP3-Compilers per Probekompilierung."""
 import sys,os,re,json
 sys.path.insert(0,os.path.dirname(__file__))

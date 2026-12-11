@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """archiv.py [NAME.zip] : aktuellen Stand (Quellcode, Werkzeuge, Doku, Beispielausgaben) als ZIP sichern.
 
 Ohne Namen: backup_JJJJMMTT_HHMM.zip im Projektverzeichnis.  __pycache__ und .pyc werden ausgelassen.

@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Erkennung der Turbo-Pascal-Version (nach terminal_info2.pl) und versionsabhaengige Parameter.
 
 Erkennung (Offsets in der COM-Datei, Basisadresse 0100h):

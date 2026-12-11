@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """batch.py : alle Beispielprogramme dekompilieren + Roundtrip, Kurzbericht."""
 import sys, os, glob, traceback
 here = os.path.dirname(os.path.abspath(__file__))

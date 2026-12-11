@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 import sys, re
 sys.path.insert(0,'tools'); sys.path.insert(0,'tpdecomp')
 from tpver import compile_v

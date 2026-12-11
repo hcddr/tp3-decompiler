@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Kommandozeile:  python main.py PROG.COM [PROG.PAS]"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -839,7 +840,10 @@ def decompile(data, name='prog'):
         for sub in getattr(r, 'subrecs', {}).values(): addrec(sub, seen + (r,))
         recs.append(r)
     for r in g.recs: addrec(r)
-    out = ['program %s;' % 'prog_1']
+    from listing import VERSIONSNAMEN
+    out = ['{ Turbo Pascal: %s (Kennung %s) }' % (VERSIONSNAMEN.get(dc.ver.name, dc.ver.name), dc.ver.name),
+           '{ Speicherende (Datenende): $%04X, Stack-Obergrenze: $%04X }' % (dc.datahi, dc.stackhi),
+           'program %s;' % 'prog_1']
     if dc.ver.major >= 2 and g.reserve != 8: out.append('{$W%d}' % (g.reserve // 2))
     if getattr(g, 'needv', False) and any(v.isvar and v.kind == 'str' or a in getattr(g, 'scalarpar', {}) and g.scalarpar[a] == 'str' for a, v in g.vars.items()): out.append('{$V-}')
     if recs:
@@ -853,7 +857,23 @@ def decompile(data, name='prog'):
     out += clines
     if absdecl: out.append('var'); out += absdecl
     out += body
-    return '\n'.join(wrap_long(out)) + '\n', g
+    return '\n'.join(blank_sections(wrap_long(out))) + '\n', g
+
+
+def blank_sections(lines):
+    """Leerzeilen zwischen den Hauptabschnitten (type/const/var/label, Prozeduren, Funktionen, Hauptprogramm)."""
+    res = []; inproc = False
+    for ln in lines:
+        top = bool(ln) and not ln[0].isspace()
+        if top and not inproc:
+            w = ln.split(None, 1)[0].lower().rstrip(';:') if ln.strip() else ''
+            start = w in ('type', 'const', 'var', 'label', 'procedure', 'function', 'begin') or (ln.startswith('{$') and not (res and res[-1].startswith('{$')))
+            if w in ('procedure', 'function'): inproc = True
+            if start and res and res[-1] != '' and not res[-1].startswith(('{ ', '{$')): res.append('')
+        elif top and ln.lower().startswith('end') and inproc:
+            inproc = False
+        res.append(ln)
+    return res
 
 
 def wrap_long(lines, limit=120):
@@ -948,7 +968,7 @@ def cli(argv):
     except Exception as e:
         sys.stderr.write('Fehler: %s\n' % e); return 1
     if not asmonly:
-        if len(pos) > 1: open(pos[1], 'w', encoding='latin1').write(src)
+        if len(pos) > 1: open(pos[1], 'w', encoding='latin1', newline='\r\n').write(src)
         else: sys.stdout.buffer.write(src.encode('latin1', 'replace'))
     if asm:
         from listing import make_listing

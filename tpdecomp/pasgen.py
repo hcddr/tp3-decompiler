@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Pascal-Generator: Anweisungsbaeume (structure.py) -> Turbo-Pascal-Quelltext.
 
 Layout-Regeln des TP3-Compilers (durch Probekompilierung ermittelt):
@@ -631,6 +632,12 @@ class Gen:
         if fields:
             r = Rec(); r.size = esize
             for off, sz in fields.items(): r.fields[off] = sz
+            sfl = {}
+            for tl, size, off, sm in acc:
+                if tl and sm is not None and len(tl) == len(strides) and off not in fields: sfl[off] = max(sfl.get(off, 0), sm if sm > 0 else 0)
+            if sfl:
+                r.sfields = dict(getattr(r, 'sfields', {}))
+                for off, sm in sfl.items(): r.fields.setdefault(off, 1); r.sfields[off] = sm
             v.rec = r; v.ekind = 'rec'
             self.recs.append(r)
         elif strmax is None and esize > 2 and len(strides) == 1 and any(sm == -1 and not off and tl for tl, size, off, sm in acc):

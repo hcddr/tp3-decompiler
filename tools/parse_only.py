@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """parse_only.py : nur dekompilieren (ohne Roundtrip), Fehler je Beispielprogramm zeigen."""
 import sys, os, glob, traceback
 here = os.path.dirname(os.path.abspath(__file__))

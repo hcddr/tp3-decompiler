@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Ruft TURBOCOM.COM (Turbo Pascal 3.0, Kommandozeilen-Compiler) im Emulator auf.
 
     python tpc.py quelle.pas      ->  quelle.com

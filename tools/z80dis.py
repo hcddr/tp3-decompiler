@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Z80-Disassembler (Dokumentierte Befehle + DD/FD/ED/CB)."""
 
 R8 = ['B', 'C', 'D', 'E', 'H', 'L', '(HL)', 'A']

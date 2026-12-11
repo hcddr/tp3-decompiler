@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Erzeugt tpdecomp/rtl_tables.py aus den RTL-Listings aller TP-Versionen."""
 import re, os
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

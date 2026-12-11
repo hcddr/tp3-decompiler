@@ -1,3 +1,4 @@
+<!-- Erstellt mit Claude Sonnet (Anthropic). -->
 # Stand der Arbeit (2026-12-01)
 
 ## Ergebnisse
@@ -180,8 +181,8 @@ Byte-identisch sind damit vierzehn Programme: SOLITAIR, retc, setc, SUPDIR, zdir
 ## Offene Punkte
 
 1. `tinst.com` ist identisch (siehe oben).
-2. `TPTERM.COM`: Blockzuweisung String/Array (Fehler 62), Typangleichung unvollständig.
-3. `readcass`: `CALL F3F8H` mit Carry-Rückgabe sollte als zusammenhängender Inline-Block erscheinen.
+2. `TPTERM.COM` ist identisch (siehe Abschnitt TPTERM).
+3. `readcass` ist identisch (siehe Abschnitt readcass).
 4. `dos-out`: siehe Abschnitt dos-in/dos-out.
 5. TP 1.00 und 2.x: Roundtrip nie gelaufen; Datenende ist Annahme.
 6. Namen sind nur Präfix + Zähler.
@@ -207,3 +208,18 @@ TPTERM.COM ist byte-identisch (15 identische Programme). blockread/blockwrite mi
 ## readcass (2026-12-07)
 
 readcass.com ist byte-identisch (16 identische Programme, alle Beispiele). Aenderungen: `LOADCHARARR` traegt die Laenge B (`('sv', adr, B)`), with-Felder werden damit `array[1..B] of char`; Zeiger an Integer-Wertparameter als `ord(p)`; Byte-Funktionsergebnis in Boolean-Variable -> Typ boolean; absarr-Namen pro Lauf eindeutig.
+
+## QTITRIS und Ausgabeformat (2026-12-09)
+
+* QTITRIS.COM (TP 3.01) ist byte-identisch (17 identische Programme). Aenderungen: Stringfelder in Array-Records (`classify_blob`), Array als ganzes Dateielement -> benannter Array-Typ (`ofiletype`, `tname`).
+* Ausgabe: jede `.pas` beginnt mit zwei Kommentarzeilen (Turbo-Pascal-Version, Speicherende/Stack-Obergrenze); Leerzeilen zwischen type/const/var/label, Prozeduren, Funktionen und Hauptprogramm (`blank_sections` in `main.py`).
+* Roundtrip-Lauf ueber alle Programme: Ordner `roundtrip_lauf_20261209/` (`befehle.sh`, `start.sh`, je Programm `.pas`, `.asm`, `.rt.pas`, Logs).
+* Python-Pfad auf diesem Rechner: `C:/Users/VolkerPohlers/AppData/Local/Python/bin/python.exe` (`python` aus der Bash findet nur den Store-Alias).
+
+## Werkzeuge und Ausgabe (2026-12-11)
+
+* `tools/rt2.py`: `[rt2]`-Protokoll mit Version, Compileroptionen, Tastenfolge und den Angleichungen (Stellen aus dem Original); `tools/tpver.py` hat dazu `keys_for(opts)`.
+* `tools/rawdiff.py`: Roundtrip ohne Angleichungen. Fuer `tinst.com` bleiben nur Installationsbereich (0153-01C8) und `LD BC` bei 20EA; `ENDOFFILET`/`PREPINPTEXT` stimmen mit dem Original ueberein.
+* Zeilenenden: `split_inc.py`, `rt2.py` (Ablage `_inc`, `.rt.pas`) und `main.py` (`PROG.PAS`) schreiben CRLF (CP/M); auf der Standardausgabe bleibt LF.
+* Roundtrip-Ablage tinst: `roundtrip_tinst_20261211/` (Original- und neu erzeugtes Binary, Quelltexte, Logs, `befehle.sh`).
+* TINST2 wurde als fehlerhaftes Sample aus allen Listen und Ordnern entfernt.

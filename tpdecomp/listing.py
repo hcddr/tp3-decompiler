@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Kommentiertes Z80-Assemblerlisting eines Turbo-Pascal-COM-Programms (optionale Ausgabe, Option -a/--asm)."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

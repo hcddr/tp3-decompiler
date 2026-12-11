@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Kleiner Z80-Emulator mit CP/M-2.2-BDOS/BIOS-Emulation.
 
 Dient dazu, TURBO.COM (Turbo Pascal 3.0) skriptgesteuert laufen zu lassen,

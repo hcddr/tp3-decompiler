@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Pascal-Ausgabe: Variablen/Typen/Layout rekonstruieren, Ausdruecke und Anweisungen drucken.
 
 Layout-Regeln des TP3-Compilers (durch Probekompilierung ermittelt):

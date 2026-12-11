@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """lab.py: Pascal-Text von stdin uebersetzen, Adressen der Variablen-Zugriffe zeigen."""
 import sys,os,re
 sys.path.insert(0,os.path.dirname(__file__))

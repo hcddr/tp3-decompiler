@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Decompiler fuer Turbo-Pascal-3.0-COM-Dateien (CP/M-80).
 
 Aufruf:  python decomp.py PROG.COM [PROG.PAS]

@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 import sys
 sys.path.insert(0,'tpdecomp')
 from decomp import Decompiler

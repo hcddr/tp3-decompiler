@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 import sys,re;sys.path.insert(0,'tools')
 from tpc import compile_pas
 from z80dis import fmt

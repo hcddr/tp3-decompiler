@@ -1,3 +1,4 @@
+<!-- Erstellt mit Claude Sonnet (Anthropic). -->
 # Funktionsweise des Decompilers
 
 Dieses Dokument beschreibt, wie aus einer Turbo-Pascal-`.COM`-Datei Pascal-Quelltext entsteht, und wie die

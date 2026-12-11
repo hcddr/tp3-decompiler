@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Strukturierung: Items (machine.py) -> Pascal-Anweisungsbaum.
 
 Jede Anweisung ist ein Tupel  (art, adresse, ...):

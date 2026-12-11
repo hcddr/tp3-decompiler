@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """roundtrip.py ORIG.COM : dekompilieren, neu uebersetzen, vergleichen."""
 import sys, os
 here = os.path.dirname(os.path.abspath(__file__))

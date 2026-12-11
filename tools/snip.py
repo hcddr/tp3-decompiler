@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """snip.py: jede Zeile der Datei = eine Anweisung; zeigt erzeugten Code des Hauptprogramms."""
 import sys,os
 sys.path.insert(0,os.path.dirname(__file__))

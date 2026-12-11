@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Interaktiven TURBO.COM (beliebige Version) im Emulator mit Tastenfolge steuern."""
 import sys, os, shutil, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

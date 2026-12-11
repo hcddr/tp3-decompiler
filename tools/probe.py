@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """probe.py datei.pas : uebersetzen und ab 20E2 disassemblieren"""
 import sys,os
 sys.path.insert(0,os.path.dirname(__file__))

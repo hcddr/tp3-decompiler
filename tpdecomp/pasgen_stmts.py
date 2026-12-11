@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 from z80dis import fmt
 """Anweisungsausgabe (wird in pasgen.Gen eingehaengt)."""
 import re
@@ -361,7 +362,9 @@ def tname(self, v):
         elif v.ekind == 'b1': et = {'c': 'char', 'b': 'boolean'}.get(self.sub.get(('e', v.addr, 0)), 'byte')
         else: et = 'integer'
         dims = ','.join('%d..%d' % (lo, lo + n - 1) for lo, n, st in v.dims)
-        return 'array[%s] of %s' % (dims, et)
+        ts_ = 'array[%s] of %s' % (dims, et)
+        if any(w.addr == v.addr for ws in getattr(self, 'fioelems', {}).values() for w in ws): return self.strtypes.setdefault(ts_, self.nm('type'))      # Element einer typisierten Datei: benannter Typ
+        return ts_
     raise Fail('tname %s' % v.kind)
 
 
@@ -986,6 +989,8 @@ def ofiletype(self, v):
         if sz is not None and sz[0] == 'k':
             n = sz[1]
             if n > 2:
+                for w in self.fioelems.get(v.addr, []):                                  # Array als ganzes Dateielement: benannter Array-Typ
+                    if w.kind == 'arr' and w.size == n and w.dims is not None: return self.tname(w)
                 for w in self.fioelems.get(v.addr, []):
                     if w.rec is not None and w.size == n: return w.rec.name
                 for w in self.fioelems.get(v.addr, []):

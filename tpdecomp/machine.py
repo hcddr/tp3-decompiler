@@ -1,3 +1,4 @@
+# Erstellt mit Claude Sonnet (Anthropic).
 """Symbolische Registermaschine fuer den Z80-Code des Turbo-Pascal-3.0-Compilers.
 
 Der Compiler ist ein Schablonen-Compiler.  Wir fuehren HL, DE und den Stack symbolisch aus; dabei
