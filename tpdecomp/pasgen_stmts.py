@@ -91,6 +91,14 @@ def pstmt(self, s, ind, labels):
                 from ptrs import match
                 m = match(lhs[1])
                 if m and m[0] in self.ptrvar and (id(self.ptrvar[m[0]]), m[1]) in self.ptrfield: want = 'p'
+            if lhs[2] == 1 and rhs[0] == 'fn' and rhs[1] == 'strtochar' and rhs[2][0][0] == 'sfn' and rhs[2][0][1] == 'copy':        # mem[b+i] := Zeichen eines Strings: absolutes Char-Array
+                bb_, tt_, oo_ = analyze_addr(lhs[1])
+                if bb_[0] == 'k' and len(tt_) == 1 and not self.ismem(bb_[1]):
+                    sz_, ix_ = split_stride(tt_[0]); lo_, ix2_ = peel_adjust(ix_)
+                    key_ = ((bb_[1] + oo_) & 0xFFFF, 'carr')
+                    self.carrlo[key_[0]] = min(self.carrlo.get(key_[0], lo_), lo_)
+                    if key_ not in self.absscal: self.absscal[key_] = self.nm('abs')
+                    return [pad + '%s[%s] := %s;' % (self.absscal[key_], self.pe(ix2_, 'i'), self.pe(rhs[2][0], 's'))]
             lv = self.lval(lhs[1], lhs[2])
             if lv.endswith('[0]') and lhs[2] == 1 and lv[:-3] in {w.name for w in self.vars.values() if w.kind == 'str' or (w.isvar and getattr(self, 'scalarpar', {}).get(w.addr) == 'str')}:
                 want = 'c'                                                              # Laengenbyte eines Strings: char
@@ -352,6 +360,8 @@ def tname(self, v):
     if v.kind == 'str': return 'string[%d]' % v.maxlen
     if v.kind == 'arr' and v.dims is not None and len(v.dims) == 1 and v.ekind in ('b1', None) and v.dims[0][2] == 1 and v.addr in getattr(self, 'absarrdst', set()) and v.size > 2:
         return self.strtypes.setdefault('array[1..%d] of byte' % v.size, self.nm('type'))              # Ziel einer Blockkopie aus absolutem Array: gleicher benannter Typ
+    if v.kind == 'fill' and v.size == 1 and self.sub.get(v.addr) in ('c', 'b'):                          # Einzelbyte, das als Zeichen (var-Parameter) benutzt wird
+        return {'c': 'char', 'b': 'boolean'}[self.sub[v.addr]]
     if v.kind == 'fill':
         if any(w.addr == v.addr for ws in getattr(self, 'fioelems', {}).values() for w in ws) and v.size > 2 and ('array[1..%d] of byte' % v.size) in self.strtypes:
             return self.strtypes['array[1..%d] of byte' % v.size]                  # Element einer typisierten Datei: gleicher benannter Typ
@@ -360,9 +370,22 @@ def tname(self, v):
         if v.ekind == 'rec': et = v.rec.name
         elif v.ekind == 'str': et = 'string[%d]' % v.maxlen
         elif v.ekind == 'b1': et = {'c': 'char', 'b': 'boolean'}.get(self.sub.get(('e', v.addr, 0)), 'byte')
+        elif getattr(v, 'esize', 2) > 2 and len(v.dims) == 1: et = self.strtypes.setdefault('array[1..%d] of %s' % (v.esize, 'char' if v.addr in getattr(self, 'elemchar', set()) else 'byte'), self.nm('type'))       # Elemente aus rohen Bytes
         else: et = 'integer'
         dims = ','.join('%d..%d' % (lo, lo + n - 1) for lo, n, st in v.dims)
         ts_ = 'array[%s] of %s' % (dims, et)
+        rows = getattr(self, '_rowtypes', None)
+        if rows is None:                                                                                   # Zeilen mehrdimensionaler Arrays, die auch als 1-dim. Variable vorkommen: benannter Zeilentyp
+            rows = self._rowtypes = {}
+            for w in self.vars.values():
+                if w.kind == 'arr' and w.dims is not None and len(w.dims) == 2 and w.ekind in ('b1', None):
+                    ety = {'c': 'char', 'b': 'boolean'}.get(self.sub.get(('e', w.addr, 0)), 'byte') if w.ekind == 'b1' else 'integer'
+                    rows['array[%d..%d] of %s' % (w.dims[1][0], w.dims[1][0] + w.dims[1][1] - 1, ety)] = w.addr
+        if len(v.dims) == 1 and ts_ in rows and any(w is not v and w.kind == 'arr' and w.dims is not None and len(w.dims) == 2 and w.dims[1][1] == v.dims[0][1] for w in self.vars.values()):
+            return self.strtypes.setdefault(ts_, self.nm('type'))
+        if len(v.dims) == 2 and ('array[%d..%d] of %s' % (v.dims[1][0], v.dims[1][0] + v.dims[1][1] - 1, et)) in rows and any(w is not v and w.kind == 'arr' and w.dims is not None and len(w.dims) == 1 and w.dims[0][1] == v.dims[1][1] for w in self.vars.values()):
+            rt = self.strtypes.setdefault('array[%d..%d] of %s' % (v.dims[1][0], v.dims[1][0] + v.dims[1][1] - 1, et), self.nm('type'))
+            return 'array[%d..%d] of %s' % (v.dims[0][0], v.dims[0][0] + v.dims[0][1] - 1, rt)
         if any(w.addr == v.addr for ws in getattr(self, 'fioelems', {}).values() for w in ws): return self.strtypes.setdefault(ts_, self.nm('type'))      # Element einer typisierten Datei: benannter Typ
         return ts_
     raise Fail('tname %s' % v.kind)
@@ -741,6 +764,10 @@ def tname2(self, v):
     if v.kind == 'set':
         # BC-Wert = Bytes: 32 -> set of char / 0..255; sonst 0..(8*n-1)
         n = v.size
+        if n > 32: n = 32
+        lo_ = getattr(self, 'setoff', {}).get(v.addr, 0) * 8
+        if lo_ and self.setchar.get(v.addr): return "set of '%s'..'%s'" % (chr(lo_), chr(lo_ + 8 * n - 1))
+        if lo_: return 'set of %d..%d' % (lo_, lo_ + 8 * n - 1)
         return 'set of char' if n == 32 and self.setchar.get(v.addr) else 'set of 0..%d' % (8 * n - 1)
     return _tname_old(self, v)
 
@@ -777,7 +804,7 @@ def rexpr(self, e, prec=0):
     if k == 'rfn':
         n, a = e[1], e[2]
         if n == 'int2real':
-            t_ = self.pe(a[0])
+            t_ = self.pe(a[0], 'i', 1) if a[0][0] in ('ld1', 'b') else self.pe(a[0])
             return '(%s)' % t_ if a[0][0] == 'bin' and prec > 0 else t_                  # Ganzzahl-Ausdruck als Operand eines Real-Ausdrucks klammern
         if n == 'neg': return '-' + self.rexpr(a[0], 9)
         if n == 'random': return 'random'
@@ -876,7 +903,7 @@ def pe3(self, e, want='i', prec=0):
         return '%s(%s)' % (e[1], self.pe(e[2][0]))
     if k == 'fn' and e[1] in ('eof', 'eoln', 'seekeof', 'seekeoln', 'filepos', 'filesize'):
         return '%s(%s)' % (e[1], self.fvar(e[2][0]))
-    if k == 'fn' and e[1] in ('bios', 'bdos', 'bdoshl'):
+    if k == 'fn' and e[1] in ('bios', 'bdos', 'bdoshl', 'bioshl'):
         return e[1] + '(%s)' % ','.join(self.bdosarg(x, i) for i, x in enumerate(e[2]))
     if k == 'sfn' and e[1] == 'paramstr':
         return 'paramstr(%s)' % self.pe(e[2][0])
@@ -902,7 +929,7 @@ def pstmt3(self, s, ind, labels):
     if s[0] == 'assign' and s[2][0] == 'real':
         return [pad + '%s := %s;' % (self.lval(s[2][1], 0), self.rexpr(s[3]))]
     if s[0] == 'assign' and s[2][0] == 'set':
-        return [pad + '%s := %s;' % (self.lval(s[2][1], 0), self.setexpr(s[3]))]
+        return [pad + '%s := %s;' % (self.lval(s[2][1], 0), self.setexpr(s[3], 'c' if (self.setchar.get(s[2][1]) or (isinstance(s[2][1], tuple) and len(s[2][1]) > 1 and self.setchar.get(s[2][1][1]))) else 'i'))]
     if s[0] == 'fcall' and s[2] == 'str':
         v, w = s[3][0], s[3][1]
         x = self.pe(v) + (':' + self.pe(w) if not (w[0] == 'k' and w[1] == 0) else '')
@@ -976,6 +1003,7 @@ def pstmt4(self, s, ind, labels):
 
 Gen.pstmt = pstmt4
 Gen.absarrs = {}
+Gen.carrlo = {}
 Gen.absarrdst = set()
 
 

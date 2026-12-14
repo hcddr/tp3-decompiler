@@ -240,10 +240,15 @@ class Gen:
             if k == 'fn' and n[1] in ('filesize', 'filepos', 'eof') and n[2] and n[2][0][0] == 'v' and len(n[2][0]) == 2:
                 base_use[n[2][0][1]] = base_use.get(n[2][0][1], 0) + 1
             if k == 'sv' and n[1][0] == 'v' and len(n[1]) == 2: base_use[n[1][1]] = base_use.get(n[1][1], 0) + 1          # Parameter als String (Adresse)
+            if k == 'read':                                                                                     # read(kbd/f, x) mit Adresse aus Parameter: var-Parameter
+                for kind_, ad_, ex_ in n[3]:
+                    if kind_ in ('char', 'byte', 'int') and ad_[0] == 'v' and len(ad_) == 2:
+                        base_use[ad_[1]] = base_use.get(ad_[1], 0) + 1
+                        self.rdsize = getattr(self, 'rdsize', {}); self.rdsize[ad_[1]] = (2 if kind_ == 'int' else 1, kind_)
             if k == 'fcall' and n[2] == 'val' and n[3][1][0] == 'v' and len(n[3][1]) == 2: base_use[n[3][1][1]] = base_use.get(n[3][1][1], 0) + 1
             if k == 'adr': addrtaken.add(n[1])
             if k == 'assign' and n[2][0] == 'var' and n[2][2] == 2:
-                if n[3][0] == 'fn' and n[3][1] in ('bdos', 'bdoshl', 'bios'): funcasg.add(n[2][1])
+                if n[3][0] == 'fn' and n[3][1] in ('bdos', 'bdoshl', 'bios', 'bioshl'): funcasg.add(n[2][1])
                 asg[n[2][1]] = asg.get(n[2][1], 0) + 1
         for pr, st in self.blocks(): walk(st, visit)
         self.withtmps = set()
@@ -330,8 +335,8 @@ class Gen:
                     self.copies.append((n[2], n[3], n[4]))
                 elif k == 'rv': self.noteobj(n[1], 'real', 6, pr)
                 elif k == 'real': self.noteobj(n[1], 'real', 6, pr)
-                elif k == 'setv': self.noteobj(n[1], 'set', n[2][1] if n[2] and n[2][0] == 'k' else 0, pr)
-                elif k == 'set': self.noteobj(n[1], 'set', n[2][1] if n[2] and n[2][0] == 'k' else 0, pr)
+                elif k == 'setv': self.noteobj(n[1], 'set', (n[2][1] & 0xFF) if n[2] and n[2][0] == 'k' else 0, pr); self.setoff = getattr(self, 'setoff', {}); self.setoff[n[1][1] if n[1][0] == 'adr' else None] = (n[2][1] >> 8) if n[2] and n[2][0] == 'k' else 0
+                elif k == 'set': self.noteobj(n[1], 'set', (n[2][1] & 0xFF) if n[2] and n[2][0] == 'k' else 0, pr); self.setoff = getattr(self, 'setoff', {}); self.setoff[n[1][1] if n[1][0] == 'adr' else None] = (n[2][1] >> 8) if n[2] and n[2][0] == 'k' else 0
                 elif k == 'adr': self.touch(n[1], 0, pr)
                 elif k in ('ld1', 'ld2'): self.noteref(n[1], 1 if k == 'ld1' else 2, pr)
                 elif k == 'ind': self.noteref(n[1], n[2], pr)
@@ -460,6 +465,10 @@ class Gen:
         self.vrecs = {}
         self.fileinfo = {}
         self.analyse()
+        for a_, (sz_, kd_) in getattr(self, 'rdsize', {}).items():                                              # gelesene var-Parameter: Groesse/Typ aus read(...)
+            if a_ in self.varparams:
+                self.noteref(a_ if False else ('v', a_), sz_, None) if False else None
+                d_ = self.varsz.setdefault(a_, {}); d_[0] = max(d_.get(0, 0), sz_)
         for tmp, (addr, scope) in self.withmap.items():
             for off, size in self.withacc.get(tmp, {}).items():
                 self.noteref(('adjk', addr, off) if off else addr, size, scope)
@@ -769,9 +778,18 @@ Gen.strchar = strchar
 
 
 def infer_types(self):
-    self.sub = {}
+    self.sub = dict(getattr(self, 'forcesub', {}))
+    for a_, (sz_, kd_) in getattr(self, 'rdsize', {}).items():
+        if kd_ == 'char' and a_ in self.varparams: self.sub[('vp', a_)] = 'c'
     for _ in range(6):
         ch = [False]
+        for src_, dst_, n_ in getattr(self, 'copies', []):                                   # Blockkopie zwischen Arrays: gleicher Elementtyp
+            bs_ = analyze_addr(src_)[0] if src_[0] not in ('lit', 'adr') else src_
+            bd_ = analyze_addr(dst_)[0] if dst_[0] not in ('lit', 'adr') else dst_
+            if bs_[0] == 'adr' and bd_[0] == 'adr':
+                k1, k2 = ('e', bs_[1], 0), ('e', bd_[1], 0)
+                if k1 in self.sub and k2 not in self.sub: self.sub[k2] = self.sub[k1]; ch[0] = True
+                elif k2 in self.sub and k1 not in self.sub: self.sub[k1] = self.sub[k2]; ch[0] = True
 
         def hint(e, t):
             if e[0] in ('b', 'ld1'):
@@ -827,6 +845,7 @@ def infer_types(self):
                         b, t, o = analyze_addr(ad)
                         if b[0] == 'adr' and not t: kk = b[1]
                         elif b[0] == 'adr': kk = ('e', b[1], o)
+                        elif b[0] == 'v' and len(b) == 2 and not t and not o and b[1] in self.varparams and getattr(self, 'scalarpar', {}).get(b[1]) == 1: kk = ('vp', b[1])      # var-Byte-Parameter als Zeichen gelesen
                         if kk is not None and self.setsub(kk, 'c'): ch[0] = True
             elif k == 'fn' and isinstance(n[1], int):
                 pr = self.dc.procs[n[1]]
@@ -1314,6 +1333,7 @@ def lval(self, addr, size, want=None):
         if v is not None and a in getattr(self, 'bufptr', set()) and not terms and not off: return '%s^' % v.name                      # Puffer-Zeiger: p^
         if v is not None and v.kind == 'int' and not v.isvar: return 'mem[%s]' % v.name                 # Wert als Speicheradresse
         if v is not None: return '%s^' % v.name
+    if size == 1 and addr[0] in ('add', 'bin', 'ld1', 'ld2'): return 'mem[%s]' % self.pe(addr, 'i')       # berechnete Adresse
     raise Fail('lval %s' % (addr,))
 
 
@@ -1335,7 +1355,7 @@ def pe(self, e, want='i', prec=0):
     """Ausdruck drucken.  want: 'i' Integer, 'c' Char, 'b' Boolean, 's' String."""
     k = e[0]
     if k == 'k':
-        if want != 'p' and e[1] in self.dc.procs and e[1] > 0x100 and not self.ismem(e[1]) and getattr(self.dc.procs[e[1]], 'name', None) and self.dc.ver.major >= 3: return 'addr(%s)' % self.dc.procs[e[1]].name
+        if want != 'p' and e[1] in self.dc.procs and e[1] > 0x100 and not self.ismem(e[1]) and getattr(self.dc.procs[e[1]], 'name', None): return 'addr(%s)' % self.dc.procs[e[1]].name
         v = e[1]
         if want == 'p' and v == 0: return 'nil'
         if want == 'c': return pchar(v)
@@ -1410,8 +1430,11 @@ def pe(self, e, want='i', prec=0):
             if want == 'c' and pr.isfunc and pr.ressize == 1 and self.sub.get(pr.resaddr) not in ('c', 'b'): return 'chr(%s)' % txt      # Byte-Funktion als Zeichen
             return txt
         if n == 'keypressed': return 'keypressed'
-        if n == 'upcase': return 'upcase(%s)' % self.pe(args[0], 'c')
+        if n == 'upcase': return ('ord(upcase(%s))' if want == 'i' and prec >= 1 else 'upcase(%s)') % self.pe(args[0], 'c')
         if n == 'odd': return 'odd(%s)' % self.pe(args[0])
+        if n == 'strtochar' and args[0][0] == 'sfn' and args[0][1] == 'copy' and args[0][2][2] == ('k', 1):                    # strtochar(copy(s,i,1)) = s[i]
+            r_ = '%s[%s]' % (self.pe(args[0][2][0], 's'), self.pe(args[0][2][1]))
+            return 'ord(%s)' % r_ if want == 'i' else r_
         if n == 'strtochar': return self.pe(args[0], 's')
         if n == 'length': return 'length(%s)' % self.pe(args[0], 's')
         if n == 'pos': return 'pos(%s,%s)' % (self.pe(args[0], 's'), self.pe(args[1], 's'))
@@ -1429,6 +1452,8 @@ def pe(self, e, want='i', prec=0):
             if 0 in v.rec.fields: return '%s.%s' % (v.name, self.fieldname(v.rec, 0))
         return self.lval(e[1], 0)
     if k == 'sch':
+        if e[1][0] in ('bin',) and e[1][1] in ('mod', 'div', 'and16', 'add', '-', '*', 'shr', 'shl', 'or16', 'xor16') or e[1][0] in ('succ', 'pred', 'adjk'):      # Zahlenausdruck als Zeichen: chr(...)
+            return 'chr(%s)' % self.pe(e[1], 'i')
         return self.pe(e[1], 'c')
     if k == 'scat':
         a_ = e[1]

@@ -288,6 +288,12 @@ class Decompiler:
         # Items bis zum Ende; Funktionsergebnis wird spaeter anhand des Epilogs erkannt
         items = []
         mach = Machine(m, self.isdata, self.procs, self.ver); mach.extlo = self.datahi; mach.isspan = self.isspan
+        # Handgeschriebener Maschinencode als ganzer Prozedurrumpf (inline(...) mit eigenen RET): Rumpf = Bytes bis zum RET vor der naechsten Prozedur
+        if m[p] == 0x00 and m[p + 1] in (0x00, 0xF5, 0xC5) and not self.at(p, 0x00, 0xC9):
+            nxs = [c for c in self.calltargets if p < c <= self.main_start]
+            nx_ = min(nxs) if nxs else self.main_start
+            if nx_ - 1 > p + 4 and m[nx_ - 1] == 0xC9 and any(m[q_] == 0xC9 for q_ in range(p, nx_ - 1)):
+                items.append(('raw', p, nx_ - 1)); p = nx_ - 1
         while True:
             if self.is_epilog(p, pr):
                 break

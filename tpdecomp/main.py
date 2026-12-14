@@ -348,6 +348,25 @@ def decompile(data, name='prog'):
                     v = g.vars[val[1][1]]
                     if v.kind in ('fill', 'blob', 'b1') and v.size and 2 < v.size <= 256: v.kind = 'str'; v.maxlen = v.size - 1; v.dims = None
     for pr, st in g.blocks(): walk(st, swv)
+    # Byte-Felder, die als ganzes Array ausgegeben werden (LOADCHARARR + WRITESTRING): Array of char
+    def cav(n):
+        if n[0] in ('write',):
+            for kind, val, w in n[3]:
+                if kind == 'str' and val[0] == 'sv' and val[1][0] == 'adr' and val[1][1] in g.vars and len(val) > 2 and val[2] is not None:
+                    v = g.vars[val[1][1]]
+                    if v.kind == 'arr' and v.ekind == 'b1' and v.dims and len(v.dims) == 1: g.forcesub = getattr(g, 'forcesub', {}); g.forcesub[('e', v.addr, 0)] = 'c'
+    g.elemchar = set()
+    def cav2(n):
+        if n[0] == 'write':
+            for kind, val, w in n[3]:
+                if kind == 'str' and val[0] == 'sv' and val[1][0] not in ('adr', 'v', 'k'):
+                    b_, t_, o_ = analyze_addr(val[1])
+                    if b_[0] == 'adr' and b_[1] in g.vars and g.vars[b_[1]].kind == 'arr' and getattr(g.vars[b_[1]], 'esize', 0) > 2: g.elemchar.add(b_[1])
+    for pr, st in g.blocks(): walk(st, cav)
+    for pr, st in g.blocks(): walk(st, cav2)
+    if getattr(g, 'forcesub', None):
+        g.infer_types()
+        for pr, st in g.blocks(): walk(st, sch)
     # Parameter, der unveraendert an einen var-String-Parameter weitergegeben wird, ist selbst ein var-String-Parameter
     chg2 = True
     while chg2:
@@ -832,7 +851,8 @@ def decompile(data, name='prog'):
             v = g.vars[a]
             absdecl.append(('  %s: array[%d..%d] of %s absolute $%X;' % (nm, v.dims[0][0], v.dims[0][0] + v.dims[0][1] - 1, pty, a)) if isarr else '  %s: %s absolute $%X;' % (nm, pty, a))
     for (a, t), nm in g.absscal.items():
-        if t == 'iarr': absdecl.append('  %s: array[%d..%d] of integer absolute $%X;' % (nm, g.iarrlo.get(a, 0), 255, a))
+        if t == 'carr': absdecl.append('  %s: array[%d..255] of char absolute $%X;' % (nm, g.carrlo.get(a, 0), a))
+        elif t == 'iarr': absdecl.append('  %s: array[%d..%d] of integer absolute $%X;' % (nm, g.iarrlo.get(a, 0), 255, a))
         else: absdecl.append('  %s: %s absolute $%X;' % (nm, 'array[1..36] of char' if t == 'arr' else ('byte' if t == 'b' else 'integer'), a))
     recs = []
     def addrec(r, seen=()):                                    # Unterrecords vor ihren Aussen-Records

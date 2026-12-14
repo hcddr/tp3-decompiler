@@ -89,6 +89,8 @@ class Machine:
         return self.RTL.get(self.w(a + 1))
 
     # ------------------------------------------------------------------
+    insn_ok = True
+
     def item(self, pc, limit=0xFFFF):
         st = self.carry if self.carry is not None else State()
         self.carry = None
@@ -105,7 +107,13 @@ class Machine:
                     return (it[0], start, npc) + it[1:], npc
                 pc = npc
                 continue
-            pc = self.generic(st, pc)
+            try: pc = self.generic(st, pc)
+            except Fail:
+                if pc != start or st.stack or self.insn_ok is False: raise
+                q = pc                                                     # unbekannter Befehl am Itemanfang: handgeschriebener Block bis zum naechsten NOP
+                while q < pc + 400 and q < limit and self.b(q) != 0x00 and self.b(q) != 0xC9: q += self.insn_len(q)
+                if q > pc and q < limit and self.b(q) == 0x00: return ('raw', start, q + 1), q + 1
+                raise
         raise Fail('kein Item bei %04X' % start)
 
     # ------------------------------------------------------------------
@@ -427,6 +435,8 @@ class Machine:
         if nm == 'INSERT':
             d = st.pop(); s = st.pop(); return ('fcall', 'insert', [s, d, st.hl], None), npc
         if nm == 'BIOS':
+            if self.b(npc) == 0x22:          # 16-Bit-Ergebnis wird weiterverwendet
+                st.hl = ('fn', 'bioshl', [st.de] + ([st.bc] if st.bc else [])); return None, npc
             if self.at(npc, 0x6F, 0x26, 0x00):
                 st.hl = ('fn', 'bios', [st.de] + ([st.bc] if st.bc else [])); return None, npc + 3
             return ('fcall', 'bios', [st.de] + ([st.bc] if st.bc else []), None), npc
